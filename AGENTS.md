@@ -1,202 +1,168 @@
-<laravel-boost-guidelines>
-=== foundation rules ===
+# qbittorrent_mcp — 架构文档
 
-# Laravel Boost Guidelines
+## 项目愿景
 
-The Laravel Boost guidelines are specifically curated by Laravel maintainers for this application. These guidelines should be followed closely to enhance the user's satisfaction building Laravel applications.
+把 qBittorrent WebAPI v2 的查询与核心写操作（添加/暂停/恢复/删除/文件优先级）能力暴露成一整套 MCP 工具，供任意 MCP 客户端（Inspector / DSH / Claude Code / opencode）直接调用，不依赖自建 UI。项目本身是一个单模块 Laravel 12 应用，除 MCP 层外不含业务页面。
 
-## Foundational Context
-This application is a Laravel application and its main Laravel ecosystems package & versions are below. You are an expert with them all. Ensure you abide by these specific packages & versions.
+## 架构总览
 
-- php - 8.3.6
-- laravel/framework (LARAVEL) - v12
-- laravel/prompts (PROMPTS) - v0
-- laravel/mcp (MCP) - v0
-- laravel/pint (PINT) - v1
-- laravel/sail (SAIL) - v1
-- phpunit/phpunit (PHPUNIT) - v11
+- **框架层**：Laravel 12（`laravel/framework v12.38.1`），路由入口 `public/index.php`，无自定义 `app/Http/Middleware`。
+- **MCP 框架层**：`laravel/mcp v0.3.3`。服务注册入口是 [routes/ai.php](routes/ai.php)，工具注册入口是 [app/Mcp/Servers/qBittorrentServer.php](app/Mcp/Servers/qBittorrentServer.php) 的 `$tools` 数组。
+- **传输层**：只有两条真正生效的路径——
+  - **stdio**：`Mcp::local('qbittorrent', ...)` → `php artisan mcp:start qbittorrent`（`StdioTransport`）
+  - **Streamable HTTP**：`Mcp::web('/mcp/qbittorrent', ...)` → `POST http://<host>:34009/mcp/qbittorrent`（`HttpTransport`；GET 同一路径固定返回 405）
+  - ⚠️ [config/mcp.php](config/mcp.php) 的 `transports` / `session` / `capabilities` 段**没有任何代码读取**（`vendor/laravel/mcp/src` 全树只有 `config('mcp.redirect_domains')` 一处调用）。改这些段不会改变行为，实际行为由 `routes/ai.php` 的注册方式决定。
+- **领域层**：`App\Services\QbittorrentService` 单例封装 `dongasai/php-qbittorrent` 客户端，负责登录复用、错误归一化与日志。
+- **工具层**：17 个 Tool 类（12 只读 + 5 写），一处一个类（`app/Services/Mcp/Tools/`），每个类只映射一组 qBittorrent API 端点；格式化/映射/校验抽在 `Support/`。
 
-## Conventions
-- You must follow all existing code conventions used in this application. When creating or editing a file, check sibling files for the correct structure, approach, naming.
-- Use descriptive names for variables and methods. For example, `isRegisteredForDiscounts`, not `discount()`.
-- Check for existing components to reuse before writing a new one.
+## 模块结构图
 
-## Verification Scripts
-- Do not create verification scripts or tinker when tests cover that functionality and prove it works. Unit and feature tests are more important.
+```mermaid
+graph TD
+    ROOT["(根) qbittorrent_mcp"] --> APP["app"]
+    APP --> SERVERS["Mcp/Servers<br/>MCP 服务器与工具注册表"]
+    APP --> SERVICES["Services<br/>QbittorrentService 客户端封装"]
+    SERVICES --> TOOLS["Mcp/Tools<br/>17 个 MCP 工具类（12 只读 + 5 写）"]
+    ROOT --> ROUTES["routes<br/>ai.php 传输注册"]
+    ROOT --> CONFIG["config<br/>mcp.php / cache / database"]
+    ROOT --> DB["database<br/>迁移与种子"]
+    ROOT --> TESTS["tests<br/>PHPUnit"]
+    ROOT --> DOCS["docs<br/>laravel/mcp 参考手册"]
 
-## Application Structure & Architecture
-- Stick to existing directory structure - don't create new base folders without approval.
-- Do not change the application's dependencies without approval.
+    click SERVERS "./app/Mcp/Servers/AGENTS.md" "查看 MCP 服务器模块"
+    click SERVICES "./app/Services/AGENTS.md" "查看 Services 模块"
+    click TOOLS "./app/Services/Mcp/Tools/AGENTS.md" "查看 MCP 工具模块"
+    click ROUTES "./routes/AGENTS.md" "查看路由模块"
+    click CONFIG "./config/AGENTS.md" "查看配置模块"
+    click DOCS "./docs/AGENTS.md" "查看文档模块"
+```
 
-## Frontend Bundling
-- If the user doesn't see a frontend change reflected in the UI, it could mean they need to run `npm run build`, `npm run dev`, or `composer run dev`. Ask them.
+## 模块索引
 
-## Replies
-- Be concise in your explanations - focus on what's important rather than explaining obvious details.
+| 模块 | 路径 | 一句话职责 | 文档 |
+| --- | --- | --- | --- |
+| MCP 服务器 | `app/Mcp/Servers/` | 定义 `qBittorrentServer`：名称、版本、instructions、`$tools` 注册表 | [AGENTS.md](app/Mcp/Servers/AGENTS.md) |
+| Services | `app/Services/` | `QbittorrentService` 单例：配置解析、登录、错误归一、日志 | [AGENTS.md](app/Services/AGENTS.md) |
+| MCP 工具 | `app/Services/Mcp/Tools/` | 17 个 Tool 类（12 只读 + 5 写），一工具一类，映射 qBittorrent WebAPI | [AGENTS.md](app/Services/Mcp/Tools/AGENTS.md) |
+| 路由 | `routes/` | `ai.php` 注册 stdio + HTTP 两种传输；`web.php` 提供只读状态首页 | [AGENTS.md](routes/AGENTS.md) |
+| 配置 | `config/` | Laravel 标准配置 + `mcp.php`（大部分段未被代码读取） | [AGENTS.md](config/AGENTS.md) |
+| 数据层 | `database/` | 4 个迁移（users / cache / jobs / mcp_sessions）、1 工厂、1 种子 | 见本文件「数据模型」 |
+| 测试 | `tests/` | PHPUnit 11，2 个脚手架 + 4 组回归测试（41 例） | 见本文件「测试策略」 |
+| 文档 | `docs/` | `laravelmcp.md`（1359 行上游手册）、`mcp.md`（工具清单，2026-11-15 增补 add_torrents） | [AGENTS.md](docs/AGENTS.md) |
 
-## Documentation Files
-- You must only create documentation files if explicitly requested by the user.
+## 对外接口（实测）
 
+`php artisan route:list` 输出 7 条路由：
 
-=== boost rules ===
+| 方法 | URI | 说明 |
+| --- | --- | --- |
+| GET/HEAD | `/` | **只读状态首页** → `QbittorrentStatusController@index`，渲染 `resources/views/qbit-status.blade.php` |
+| GET/HEAD | `status.json` | 同上一份数据的 JSON 版 → `QbittorrentStatusController@json` |
+| POST | `mcp/qbittorrent` | MCP Streamable HTTP 入口，中间件 `ReorderJsonAccept` + `AddWwwAuthenticateHeader` |
+| GET/HEAD | `mcp/qbittorrent` | 固定 405（MCP 规范要求） |
+| GET/HEAD | `up` | 健康检查 |
+| POST | `_boost/browser-logs` | Laravel Boost 注入，仅开发期 |
+| GET/HEAD | `storage/{path}` | 本地磁盘公开读 |
 
-## Laravel Boost
-- Laravel Boost is an MCP server that comes with powerful tools designed specifically for this application. Use them.
+17 个工具（`tools/list` 实测名称；12 只读 + 5 写）：
 
-## Artisan
-- Use the `list-artisan-commands` tool when you need to call an Artisan command to double check the available parameters.
+```
+# 只读
+get_server_info          get_app_preferences        get_global_limits
+get_main_data            get_torrent_peers_data     list_torrents
+get_torrent_properties   get_torrent_trackers       get_torrent_web_seeds
+get_torrent_contents     get_torrent_piece_states   get_torrent_piece_hashes
+# 写操作（无 readOnlyHint）
+add_torrents             pause_torrents            resume_torrents
+delete_torrents          set_file_priority
+```
 
-## URLs
-- Whenever you share a project URL with the user you should use the `get-absolute-url` tool to ensure you're using the correct scheme, domain / IP, and port.
+写操作：`pause_torrents` / `resume_torrents` 标 `idempotentHint`，`delete_torrents` /
+`set_file_priority` 标 `destructiveHint`（`add_torrents` 两个都不标）；`delete_torrents` 必须显式
+`confirm=true`，删数据文件还要 `confirm_delete_files=true`。
+`add_torrents` 的 `/torrents/add` 成功失败都返回 HTTP 200（正文 `Ok.`/`Fails.`），
+工具会先算预期 infohash 再回读核对。
 
-## Tinker / Debugging
-- You should use the `tinker` tool when you need to execute PHP to debug code or query Eloquent models directly.
-- Use the `database-query` tool when you only need to read from the database.
+## 数据模型
 
-## Reading Browser Logs With the `browser-logs` Tool
-- You can read browser logs, errors, and exceptions using the `browser-logs` tool from Boost.
-- Only recent browser logs will be useful - ignore old logs.
+- 业务数据**全部来自 qBittorrent 远端 API**，本仓库不落库。
+- 本地库仅承载框架设施：`users`（脚手架，`App\Models\User` **类文件不存在**，见「已知陷阱」）、`cache` / `cache_locks`、`jobs` / `job_batches` / `failed_jobs`、`mcp_sessions`（`id` 主键 + `payload` + `last_activity`，用于 MCP HTTP 会话持久化）。
+- 默认连接 `sqlite`（`DB_CONNECTION` 未设置时回落），库文件 `database/database.sqlite`（被 `.gitignore` 忽略）。
 
-## Searching Documentation (Critically Important)
-- Boost comes with a powerful `search-docs` tool you should use before any other approaches. This tool automatically passes a list of installed packages and their versions to the remote Boost API, so it returns only version-specific documentation specific for the user's circumstance. You should pass an array of packages to filter on if you know you need docs for particular packages.
-- The 'search-docs' tool is perfect for all Laravel related packages, including Laravel, Inertia, Livewire, Filament, Tailwind, Pest, Nova, Nightwatch, etc.
-- You must use this tool to search for Laravel-ecosystem documentation before falling back to other approaches.
-- Search the documentation before making code changes to ensure we are taking the correct approach.
-- Use multiple, broad, simple, topic based queries to start. For example: `['rate limiting', 'routing rate limiting', 'routing']`.
-- Do not add package names to queries - package information is already shared. For example, use `test resource table`, not `filament 4 test resource table`.
+## 运行与开发
 
-### Available Search Syntax
-- You can and should pass multiple queries at once. The most relevant results will be returned first.
+```bash
+# stdio（本仓库最常用）
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | php artisan mcp:start qbittorrent
 
-1. Simple Word Searches with auto-stemming - query=authentication - finds 'authenticate' and 'auth'
-2. Multiple Words (AND Logic) - query=rate limit - finds knowledge containing both "rate" AND "limit"
-3. Quoted Phrases (Exact Position) - query="infinite scroll" - Words must be adjacent and in that order
-4. Mixed Queries - query=middleware "rate limit" - "middleware" AND exact phrase "rate limit"
-5. Multiple Queries - queries=["authentication", "middleware"] - ANY of these terms
+# HTTP（本机裸跑）
+composer run server                              # 34009，已内置 PHP_CLI_SERVER_WORKERS=4 + --no-reload
+php artisan serve --host=0.0.0.0 --port=34009 --no-reload
 
+# HTTP（Docker，挂载式）
+docker compose up -d                             # 代码走卷挂载，改代码后只需 restart
+docker compose restart
 
-=== php rules ===
+# Inspector
+php artisan mcp:inspector mcp/qbittorrent           # web 服务器
+php artisan mcp:inspector qbittorrent               # local 服务器
+```
 
-## PHP
+必填环境变量（`QBITTORRENT_URL` / `QBITTORRENT_USERNAME` / `QBITTORRENT_PASSWORD` / `QBITTORRENT_TIMEOUT` / `QBITTORRENT_VERIFY_SSL`），见 [.env.example](.env.example)。
 
-- Always use curly braces for control structures, even if it has one line.
+## 已知陷阱（写代码前必读）
 
-### Constructors
-- Use PHP 8 constructor property promotion in `__construct()`.
-    - <code-snippet>public function __construct(public GitHub $github) { }</code-snippet>
-- Do not allow empty `__construct()` methods with zero parameters.
+1. **不要执行 `php artisan config:cache`。** `QbittorrentService` 走 `config('qbittorrent.url', env(...))`，但 `config/qbittorrent.php` **不存在**，`config()` 恒返回 null，实际值靠 `env()` 兜底。配置缓存后 `env()` 返回 null，连接会静默回落到 `http://localhost:8080`。
+   > 实测：未缓存时解析出 `http://192.168.4.105:8989/`；`config:cache` 后解析出 `http://localhost:8080`。
+2. **新增工具必须显式写 `$name` / `$title`。** `Primitive::name()` 会回退到 `Str::kebab(class_basename)`，产出 `get-torrent-xxx-tool` 这类名字。2026-11-12 已把历史上 5 个漏写 `$name` 的工具补齐，现在 17/17 都是 snake_case；后续新增仍必须显式声明。
+3. **`App\Models\User` 不存在**（`app/Models/` 目录缺失），但 `database/seeders/DatabaseSeeder.php` 引用它 → `php artisan db:seed` 必然 fatal。
+4. **错误返回一律用 `Response::error()`。** 2026-11-12 已把 `ServerInfoTool` / `GetAppPreferencesTool` / `GetGlobalLimitsTool` 三个吞异常的 `Response::text('...失败: ...')` 改掉，现在 17/17 失败都返回 `isError: true`。
+   - 配套坑：`Request::string()` 返回 `Stringable`，塞进 `http_build_query` 会被静默丢弃（`list_torrents` 的 filter/sort 曾经全部失效），也不能用于 `===` 比较（`get_torrent_properties` 曾经永远报「未找到种子」）。一律 `(string) $request->string(...)`。
+5. **工具清单以 `php artisan mcp:start qbittorrent` 的 `tools/list` 为准。**（`docs/mcp.md` 已于 2026-11-12 重写，历史错误保留在 [docs/AGENTS.md](docs/AGENTS.md) 的 FAQ 里。）
+6. **Docker 采用挂载式开发部署**（2026-11-11 定稿）：[Dockerfile](Dockerfile) 只有 `FROM php:8.3-cli` + 一行 ini + `CMD artisan serve`，**不 COPY 源码、不 composer install**；代码/配置/`database/database.sqlite` 全部由 [compose.yml](compose.yml) 的 `.:/var/www/html` 挂载。容器 `user: "1000:1000"`（宿主 uid）避免挂载目录写权限问题。改代码后**无需重建镜像**，直接 `docker compose restart` 即可。
+   - 坑：`php:8.3-cli` 无 Apache（`artisan serve` 底层是 `php -S`，够用）；该镜像也**没有 zip/unzip**，若将来改回镜像内 `composer install` 必须先 `apt-get install unzip`。
+   - 坑：宿主 `app/Services/` 目录权限是 700，若改回 `COPY . .` 且以 `www-data` 运行会 `Permission denied`。
+7. **`compose.yml` 与 `docker-compose.dev.yml` 曾是同一份内容**；现在只有 [compose.yml](compose.yml) 是挂载式（`docker-compose.dev.yml` 仍是旧的镜像内构建写法，未同步）。`compose.yml` 仍未纳入版本控制。
 
-### Type Declarations
-- Always use explicit return type declarations for methods and functions.
-- Use appropriate PHP type hints for method parameters.
+## 测试策略
 
-<code-snippet name="Explicit Return Types and Method Params" lang="php">
-protected function isAccessible(User $user, ?string $path = null): bool
-{
-    ...
-}
-</code-snippet>
+- 框架：PHPUnit 11.5.44，配置见 [phpunit.xml](phpunit.xml)（testing 环境用 `array` cache/session、`sqlite :memory:`）。
+- 现状：`QbittorrentFormatterTest`（13 例）+ `TorrentMapperTest`（8 例）+ `TorrentActionsTest`（13 例）+ `TorrentFileSupportTest`（5 例）覆盖枚举、哨兵值、字段映射、filter/sort 校验、名字搜索、写操作参数校验与种子文件解析；另有 2 个脚手架用例。Tool 类仍靠端到端手工验证（依赖真实 qBittorrent）。
+- `php artisan test` 实测：41 passed / 190 assertions。
+- 若要补工具测试，用框架自带能力（避免真的打 qBittorrent）：
+  ```php
+  $response = qBittorrentServer::tool(ListTorrentsTool::class, ['filter' => 'all']);
+  $response->assertOk();
+  ```
+- 改了 Tool 类后，必须跑 `vendor/bin/pint --dirty`。当前 `vendor/bin/pint --test app tests` 全绿（34 个文件）。
 
-## Comments
-- Prefer PHPDoc blocks over comments. Never use comments within the code itself unless there is something _very_ complex going on.
+## 编码规范
 
-## PHPDoc Blocks
-- Add useful array shape type definitions for arrays when appropriate.
+- 命名空间：`App\Services\Mcp\Tools\{ClassName}`；**工具目录不在 `app/Mcp` 下**（`config/mcp.php` 的 `discovery.directories` 默认 `app/Mcp`，但本仓库工具是显式注册进 `$tools`，自动发现未参与）。
+- 一个工具一个类，类里：`$description`（中文）、`$name`、`$title`、`schema(JsonSchema $schema)`、`handle(Request $request): Response`，外加 `private function execute(...): array` 做实际调用。
+- 只读工具加 `#[IsReadOnly]`、幂等工具加 `#[IsIdempotent]`、破坏性工具加 `#[IsDestructive]`（12 只读全加 `IsReadOnly`；`pause/resume` 加 `IsIdempotent`；`delete/set_file_priority` 加 `IsDestructive`；`add_torrents` 不加额外注解）。
+- 格式化/枚举/字段映射一律走 `Support/QbittorrentFormatter` 与 `Support/TorrentMapper`，不要在 Tool 里再写一份 `formatBytes`。
+- 返回值统一 `json_encode(..., JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)` 包进 `Response::text()`。
+- 一律用构造函数属性提升、显式返回类型、控制结构必带花括号（与仓库现有风格一致）。
+- 提交前 `vendor/bin/pint --dirty`。
 
-## Enums
-- Typically, keys in an Enum should be TitleCase. For example: `FavoritePerson`, `BestLake`, `Monthly`.
+## AI 使用指引
 
+- 加一个工具：① 在 `app/Services/Mcp/Tools/` 建类（照抄 `ServerInfoTool` 结构）→ ② 加进 `qBittorrentServer::$tools` → ③ 在 `qBittorrentServer` 的 instructions MARKDOWN 里补一段 → ④ 用 `tools/list` 验证名字是 `snake_case`（不是 `xxx-tool`）→ ⑤ 工具数超过 `$defaultPaginationLength`（当前 50）时要同步抬高，否则会被分页截断。
+- 改传输方式：只动 `routes/ai.php`，不要动 `config/mcp.php` 的 `transports` 段（死配置）。
+- 排查「连不上」：先 `curl` qBittorrent 本体，再 `php artisan mcp:start qbittorrent` 手发 `tools/call`。
+- 不要 `config:cache`；不要 `db:seed`；不要把 `http_dedicated` 当既有实现来改。
+- 仓库分支为 `laravel`（默认），另有 `main`；远端 `origin git@github.com:dongasai/qbittorrent_mcp.git`。
 
-=== laravel/core rules ===
+## 变更记录 (Changelog)
 
-## Do Things the Laravel Way
-
-- Use `php artisan make:` commands to create new files (i.e. migrations, controllers, models, etc.). You can list available Artisan commands using the `list-artisan-commands` tool.
-- If you're creating a generic PHP class, use `artisan make:class`.
-- Pass `--no-interaction` to all Artisan commands to ensure they work without user input. You should also pass the correct `--options` to ensure correct behavior.
-
-### Database
-- Always use proper Eloquent relationship methods with return type hints. Prefer relationship methods over raw queries or manual joins.
-- Use Eloquent models and relationships before suggesting raw database queries
-- Avoid `DB::`; prefer `Model::query()`. Generate code that leverages Laravel's ORM capabilities rather than bypassing them.
-- Generate code that prevents N+1 query problems by using eager loading.
-- Use Laravel's query builder for very complex database operations.
-
-### Model Creation
-- When creating new models, create useful factories and seeders for them too. Ask the user if they need any other things, using `list-artisan-commands` to check the available options to `php artisan make:model`.
-
-### APIs & Eloquent Resources
-- For APIs, default to using Eloquent API Resources and API versioning unless existing API routes do not, then you should follow existing application convention.
-
-### Controllers & Validation
-- Always create Form Request classes for validation rather than inline validation in controllers. Include both validation rules and custom error messages.
-- Check sibling Form Requests to see if the application uses array or string based validation rules.
-
-### Queues
-- Use queued jobs for time-consuming operations with the `ShouldQueue` interface.
-
-### Authentication & Authorization
-- Use Laravel's built-in authentication and authorization features (gates, policies, Sanctum, etc.).
-
-### URL Generation
-- When generating links to other pages, prefer named routes and the `route()` function.
-
-### Configuration
-- Use environment variables only in configuration files - never use the `env()` function directly outside of config files. Always use `config('app.name')`, not `env('APP_NAME')`.
-
-### Testing
-- When creating models for tests, use the factories for the models. Check if the factory has custom states that can be used before manually setting up the model.
-- Faker: Use methods such as `$this->faker->word()` or `fake()->randomDigit()`. Follow existing conventions whether to use `$this->faker` or `fake()`.
-- When creating tests, make use of `php artisan make:test [options] <name>` to create a feature test, and pass `--unit` to create a unit test. Most tests should be feature tests.
-
-### Vite Error
-- If you receive an "Illuminate\Foundation\ViteException: Unable to locate file in Vite manifest" error, you can run `npm run build` or ask the user to run `npm run dev` or `composer run dev`.
-
-
-=== laravel/v12 rules ===
-
-## Laravel 12
-
-- Use the `search-docs` tool to get version specific documentation.
-- Since Laravel 11, Laravel has a new streamlined file structure which this project uses.
-
-### Laravel 12 Structure
-- No middleware files in `app/Http/Middleware/`.
-- `bootstrap/app.php` is the file to register middleware, exceptions, and routing files.
-- `bootstrap/providers.php` contains application specific service providers.
-- **No app\Console\Kernel.php** - use `bootstrap/app.php` or `routes/console.php` for console configuration.
-- **Commands auto-register** - files in `app/Console/Commands/` are automatically available and do not require manual registration.
-
-### Database
-- When modifying a column, the migration must include all of the attributes that were previously defined on the column. Otherwise, they will be dropped and lost.
-- Laravel 11 allows limiting eagerly loaded records natively, without external packages: `$query->latest()->limit(10);`.
-
-### Models
-- Casts can and likely should be set in a `casts()` method on a model rather than the `$casts` property. Follow existing conventions from other models.
-
-
-=== pint/core rules ===
-
-## Laravel Pint Code Formatter
-
-- You must run `vendor/bin/pint --dirty` before finalizing changes to ensure your code matches the project's expected style.
-- Do not run `vendor/bin/pint --test`, simply run `vendor/bin/pint` to fix any formatting issues.
-
-
-=== phpunit/core rules ===
-
-## PHPUnit Core
-
-- This application uses PHPUnit for testing. All tests must be written as PHPUnit classes. Use `php artisan make:test --phpunit <name>` to create a new test.
-- If you see a test using "Pest", convert it to PHPUnit.
-- Every time a test has been updated, run that singular test.
-- When the tests relating to your feature are passing, ask the user if they would like to also run the entire test suite to make sure everything is still passing.
-- Tests should test all of the happy paths, failure paths, and weird paths.
-- You must not remove any tests or test files from the tests directory without approval. These are not temporary or helper files, these are core to the application.
-
-### Running Tests
-- Run the minimal number of tests, using an appropriate filter, before finalizing.
-- To run all tests: `php artisan test`.
-- To run all tests in a file: `php artisan test tests/Feature/ExampleTest.php`.
-- To filter on a particular test name: `php artisan test --filter=testName` (recommended after making a change to a related file).
-</laravel-boost-guidelines>
+- **2026-11-15T02:30:00+0800** — 新增 `add_torrents`（工具总数 16 → 17，12 只读 + 5 写）：支持磁力/URL、本地 .torrent 路径、base64 三种入参，multipart 上传走传输层；配 `Support/TorrentFileSupport` 本地算 infohash 用于加完回读核对；补 5 例单测（共 41 例 / 190 断言）。同时 `list_torrents` 增加 `name` 本地搜索。
+- **2026-11-12T05:00:00+0800** — 新增 4 个写操作工具（`pause_torrents` / `resume_torrents` / `delete_torrents` / `set_file_priority`），工具总数 12 → 16；`list_torrents` 增加 filter/sort 本地白名单（qBittorrent 会静默忽略非法 filter、并对非法 sort 返回非 JSON 400）；`qBittorrentServer::$defaultPaginationLength` 15 → 50（16 个工具否则被分页截断）；单元测试 23 → 34 例。
+- **2026-11-12T03:20:00+0800** — 12 个 MCP 工具全量缺陷修复（详见 [app/Services/Mcp/Tools/AGENTS.md](app/Services/Mcp/Tools/AGENTS.md)）：补齐 `$name`/`$title`/注解、统一 `Response::error()`、修 Stringable 取参、peers 改走 `/sync/torrentPeers`、webseeds 端点大小写、`/files` 进度口径、pieceStates 已下载判定、tracker 状态枚举、5.x 字段名与 stoppedUP 完成态；新增 `Support/QbittorrentFormatter` 与 `Support/TorrentMapper`；单元测试 23 例全绿、pint 全绿；容器重启后 12 个工具经 HTTP `tools/call` 全部通过。
+- **2026-11-11T11:16:09+0800** — init-architect 首次初始化。根 `AGENTS.md` 全量重写（运行时该文件为 0 字节；HEAD 版本是 `php artisan boost:install` 生成的 Laravel Boost guidelines，本次未恢复，需要时 `git checkout HEAD -- AGENTS.md`）。新建模块文档：`app/Mcp/Servers`、`app/Services`、`app/Services/Mcp/Tools`、`routes`、`config`、`docs`；新建 `.agents/index.json`。工作区另有未提交变更：`AGENTS.md` 被清空、`CLAUDE.md` 被删除、`compose.yml` 未跟踪——均保持原样未动。
+- **2026-11-11T14:37:29+0800** — Docker 改为挂载式。`Dockerfile` 精简到 6 行有效指令（只保留 `php:8.3-cli` 基座、`max_execution_time=120`、`CMD artisan serve`），删掉 `COPY . .` / `composer install` / `unzip` / `chmod`；`compose.yml` 增加 `.:/var/www/html` 卷挂载、`user: "1000:1000"`、`working_dir`、`PHP_CLI_SERVER_WORKERS=4`；`.dockerignore` 收窄为仅排除 `vendor`/`node_modules`/`.git`。修复了 `GET /` 因 `database/database.sqlite` 不在镜像内而抛 QueryException 的问题（现由挂载提供库文件）。
+- **2026-11-11T23:19:53+0800** — 首页改为只读 qBittorrent 状态看板。新增 `App\Http\Controllers\QbittorrentStatusController`（`index` 渲染 `resources/views/qbit-status.blade.php`，`json` 输出 `/status.json`），`routes/web.php` 从脚手架 welcome 切换到它。只调 5 个 GET 端点（app/version、app/webapiVersion、app/buildInfo、transfer/info、torrents/info），无任何写操作。
+  - 关键坑 1：`torrents/info` 全量实测 **46MB / 4051 个种子 / json_decode 峰值 118MB**，容器默认 `memory_limit=128M` 直接 OOM 500。修法：`Dockerfile` 把 ini 改为 `memory_limit=512M`；同时控制器**不走**客户端对象化列表（会构造 4051 个 TorrentInfo 对象、内存翻倍），改为直接解析原始 JSON 只取前 30 条。
+  - 关键坑 2：首页采集 ~2.5s，加 `Cache::remember('qbit.status.snapshot', 10, ...)` 缓存 10 秒，二次请求 15ms。
+  - 关键坑 3：`QbittorrentService` 现在真正接线了 `QBITTORRENT_TIMEOUT` / `QBITTORRENT_VERIFY_SSL`（原来只写不读，连不上要空等库默认 30s）。
+  - 实测：页面 200、`已连接`、30 行种子表格、`/status.json` 返回 `ok:true / v5.1.2 / api 2.11.4 / 4051 个种子`；MCP 端点 `tools/list` 仍 12 tools；`php artisan test` 2 passed。

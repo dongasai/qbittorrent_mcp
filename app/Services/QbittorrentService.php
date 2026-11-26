@@ -55,11 +55,24 @@ class QbittorrentService
     public function getClient(): Client
     {
         if ($this->client === null) {
-            $this->client = new Client($this->baseUrl, $this->username, $this->password);
+            $client = new Client($this->baseUrl, $this->username, $this->password);
 
-            if (! $this->client->login()) {
+            // .env 里的 QBITTORRENT_TIMEOUT / QBITTORRENT_VERIFY_SSL 原本没人读，
+            // 导致「连不上」要空等库默认的 30 秒。这里真正把它们接上传输层。
+            $timeout = (int) env('QBITTORRENT_TIMEOUT', 30);
+            $verifySsl = filter_var(env('QBITTORRENT_VERIFY_SSL', true), FILTER_VALIDATE_BOOLEAN);
+
+            /** @var \PhpQbittorrent\Transport\CurlTransport $transport */
+            $transport = $client->getTransport();
+            $transport->setTimeout($timeout);
+            $transport->setConnectTimeout(min(5.0, (float) $timeout));
+            $transport->setVerifySSL($verifySsl);
+
+            if (! $client->login()) {
                 throw new \RuntimeException('无法连接到 qBittorrent 服务器，请检查连接配置');
             }
+
+            $this->client = $client;
         }
 
         return $this->client;

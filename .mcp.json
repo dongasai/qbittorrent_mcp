@@ -1,11 +1,8 @@
 {
-    "mcpServers": {
-        "laravel-boost": {
-            "command": "php",
-            "args": [
-                "artisan",
-                "boost:mcp"
-            ]
-        }
+  "mcpServers": {
+    "qbittorrent": {
+      "type": "http",
+      "url": "http://192.168.4.107:34009/mcp/qbittorrent"
     }
+  }
 }

@@ -1,0 +1,114 @@
+{
+  "generated_at": "2026-11-11T11:25:36+0800",
+  "generator": "init-architect",
+  "repo": {
+    "root": ".",
+    "branch": "laravel",
+    "remote": "git@github.com:dongasai/qbittorrent_mcp.git",
+    "stack": ["php 8.3/8.4", "laravel/framework v12.38.1", "laravel/mcp v0.3.3", "dongasai/php-qbittorrent dev-main", "phpunit 11.5.44", "pint 1.25.1"]
+  },
+  "ignore_rules": {
+    "source": ".gitignore + 默认规则",
+    "patterns": [
+      "*.log", ".env", ".env.backup", ".env.production", "/.vscode", "/node_modules",
+      "/public/build", "/public/hot", "/public/storage", "/storage/*.key", "/storage/pail",
+      "/vendor", "database/.sqlite*", "bootstrap/cache/*", ".phpunit.result.cache", "/.idea",
+      "Homestead.json", "Homestead.yaml", "Thumbs.db", ".DS_Store", "/auth.json"
+    ],
+    "ignored_top_dirs": {
+      "vendor": 8611,
+      "storage/framework/views": 55,
+      "storage/logs": 3,
+      ".git": 215,
+      "node_modules": 0
+    }
+  },
+  "coverage": {
+    "estimated_total_in_scope_files": 80,
+    "scanned_files": 80,
+    "coverage_percent": 100,
+    "binary_or_large_skipped": ["composer.lock (320KB)", "public/favicon.ico"],
+    "notes": "全部非忽略且在版本控制内的文本文件均读取或按类型抽样；storage/framework/views 等生成物按忽略规则跳过。"
+  },
+  "truncated": false,
+  "modules": [
+    {
+      "path": "app/Mcp/Servers",
+      "doc": "app/Mcp/Servers/AGENTS.md",
+      "responsibility": "定义 qBittorrentServer：服务器名/版本/instructions 与 $tools 注册表",
+      "entry": "app/Mcp/Servers/qBittorrentServer.php",
+      "registered_via": "routes/ai.php",
+      "tests": false,
+      "key_files": ["qBittorrentServer.php"],
+      "gaps": ["instructions 里的工具名与实际 tools/list 不一致"]
+    },
+    {
+      "path": "app/Services",
+      "doc": "app/Services/AGENTS.md",
+      "responsibility": "QbittorrentService 单例：配置解析、登录、错误归一、日志",
+      "entry": "app/Services/QbittorrentService.php",
+      "tests": false,
+      "key_files": ["QbittorrentService.php"],
+      "gaps": ["config/qbittorrent.php 缺失导致 config() 永远 null", "QBITTORRENT_TIMEOUT / VERIFY_SSL 未被读取"]
+    },
+    {
+      "path": "app/Services/Mcp/Tools",
+      "doc": "app/Services/Mcp/Tools/AGENTS.md",
+      "responsibility": "12 个 MCP 工具类，一工具一类，映射 qBittorrent WebAPI 只读端点",
+      "entry": "app/Mcp/Servers/qBittorrentServer.php ($tools)",
+      "tests": false,
+      "key_files": [
+        "ServerInfoTool.php", "GetAppPreferencesTool.php", "GetGlobalLimitsTool.php",
+        "GetMainDataTool.php", "ListTorrentsTool.php", "GetTorrentPeersDataTool.php",
+        "GetTorrentPropertiesTool.php", "GetTorrentTrackersTool.php", "GetTorrentWebSeedsTool.php",
+        "GetTorrentContentsTool.php", "GetTorrentPieceStatesTool.php", "GetTorrentPieceHashesTool.php"
+      ],
+      "gaps": [
+        "5 个工具缺 $name → 工具名回退为 get-torrent-xxx-tool",
+        "5 个回退名工具缺少 IsReadOnly/IsIdempotent 注解",
+        "3 个工具用 Response::text 吞异常（isError=false）",
+        "4 个文件 Pint 不合规",
+        "零测试覆盖"
+      ]
+    },
+    {
+      "path": "routes",
+      "doc": "routes/AGENTS.md",
+      "responsibility": "ai.php 注册 stdio + HTTP 传输；web.php welcome；console.php inspire",
+      "entry": "routes/ai.php",
+      "tests": false,
+      "key_files": ["ai.php", "web.php", "console.php"],
+      "gaps": ["MCP 路由无测试覆盖"]
+    },
+    {
+      "path": "config",
+      "doc": "config/AGENTS.md",
+      "responsibility": "Laravel 标准配置 + mcp.php（绝大多数段无代码读取）",
+      "tests": false,
+      "key_files": ["mcp.php", "logging.php", "database.php", "cache.php", "session.php"],
+      "gaps": ["config/mcp.php 的 server/discovery/transports/session/capabilities 均为死配置", "config/qbittorrent.php 不存在"]
+    },
+    {
+      "path": "docs",
+      "doc": "docs/AGENTS.md",
+      "responsibility": "laravel/mcp 上游手册抄录 + 本项目工具清单",
+      "tests": false,
+      "key_files": ["laravelmcp.md", "mcp.md"],
+      "gaps": ["mcp.md 有三处已被证伪的命令/工具名", "mcp.md 列出未实现的写操作工具"]
+    }
+  ],
+  "uncovered_areas": [
+    {"area": "database", "reason": "仅框架脚手架迁移 + 1 个 mcp_sessions 迁移，已在根 AGENTS.md 数据模型节说明"},
+    {"area": "tests", "reason": "只有 2 个脚手架 ExampleTest，已在根 AGENTS.md 测试策略节说明"},
+    {"area": "resources / public / bootstrap", "reason": "Laravel 脚手架原样未改，无需单独文档"},
+    {"area": "Dockerfile / compose.yml", "reason": "非代码模块；Dockerfile 不可构建的结论已写入根 AGENTS.md 陷阱 6"}
+  ],
+  "next_steps": [
+    "补测试：优先为 ListTorrentsTool / ServerInfoTool 写 PHPUnit（用 qBittorrentServer::tool()，mock 掉 QbittorrentService）",
+    "修复 5 个工具的 $name 与注解，使工具名与 instructions 一致",
+    "统一错误返回为 Response::error()",
+    "修复 Dockerfile：换 php:8.3-apache 基座、去掉不存在的 COPY docker/php.ini、补 COPY . . 与 composer install",
+    "重写 docs/mcp.md 使其与 tools/list 实测一致",
+    "给 QbittorrentService 增加 config/qbittorrent.php 以免 config:cache 场景静默退化"
+  ]
+}

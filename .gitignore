@@ -22,3 +22,7 @@
 Homestead.json
 Homestead.yaml
 Thumbs.db
+# docker
+compose.yml
+# DSH 本地工具策略
+.dsh/

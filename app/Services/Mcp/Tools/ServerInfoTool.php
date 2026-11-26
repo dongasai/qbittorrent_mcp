@@ -14,7 +14,11 @@ use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 /**
  * qBittorrent 服务器信息工具
  *
- * 获取 qBittorrent 服务器的完整信息，包括应用版本、API版本、构建信息和默认保存位置
+ * 获取应用版本、WebAPI 版本、构建信息与默认保存位置。
+ *
+ * 历史实现把异常吞成 `Response::text('...失败: ...')`，客户端拿到
+ * isError=false 的「成功」文本，连不上服务器也看不出失败；现已统一改为
+ * Response::error()。
  */
 #[IsReadOnly]
 #[IsIdempotent]
@@ -56,26 +60,24 @@ class ServerInfoTool extends Tool
             $qbittorrent = QbittorrentService::getInstance();
 
             $serverInfo = $qbittorrent->executeWithAuth(function ($client) use ($qbittorrent) {
-                // 获取应用版本
                 $versionRequest = \PhpQbittorrent\Request\Application\GetVersionRequest::create();
                 $versionResponse = $client->application()->getVersion($versionRequest);
                 $version = $versionResponse->isSuccess() ? $versionResponse->getVersion() : '未知';
 
-                // 获取 Web API 版本
                 $apiVersionRequest = \PhpQbittorrent\Request\Application\GetWebApiVersionRequest::create();
                 $apiVersionResponse = $client->application()->getWebApiVersion($apiVersionRequest);
                 $apiVersion = $apiVersionResponse->isSuccess() ? $apiVersionResponse->getVersion() : '未知';
 
-                // 获取构建信息
                 $buildInfoRequest = \PhpQbittorrent\Request\Application\GetBuildInfoRequest::create();
                 $buildInfoResponse = $client->application()->getBuildInfo($buildInfoRequest);
                 $buildInfo = $buildInfoResponse->isSuccess() ? $buildInfoResponse->getBuildInfo() : [];
 
-                // 获取默认保存位置
                 $savePath = '';
+
                 try {
                     $preferencesRequest = \PhpQbittorrent\Request\Application\GetPreferencesRequest::create();
                     $preferencesResponse = $client->application()->getPreferences($preferencesRequest);
+
                     if ($preferencesResponse->isSuccess()) {
                         $preferences = $preferencesResponse->getData()['preferences'] ?? [];
                         $savePath = $preferences['save_path'] ?? '';
@@ -99,14 +101,13 @@ class ServerInfoTool extends Tool
             });
 
             return Response::text(json_encode($serverInfo, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-
         } catch (\Exception $e) {
             Log::error('获取服务器信息失败', [
                 'error' => $e->getMessage(),
                 'trace' => $e->getTraceAsString(),
             ]);
 
-            return Response::text('获取服务器信息失败: '.$e->getMessage());
+            return Response::error('获取服务器信息失败: '.$e->getMessage());
         }
     }
 }

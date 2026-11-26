@@ -2,135 +2,143 @@
 
 namespace App\Services\Mcp\Tools;
 
+use App\Services\Mcp\Tools\Support\QbittorrentFormatter;
 use App\Services\QbittorrentService;
-use Laravel\Mcp\Server\Tool;
+use Illuminate\JsonSchema\JsonSchema;
+use Illuminate\Support\Facades\Log;
 use Laravel\Mcp\Request;
 use Laravel\Mcp\Response;
-use Illuminate\Support\Facades\Log;
+use Laravel\Mcp\Server\Tool;
+use Laravel\Mcp\Server\Tools\Annotations\IsIdempotent;
+use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 
 /**
- * 获取种子Trackers信息工具
+ * qBittorrent 获取种子 Tracker 信息工具
  *
- * 专门用于获取指定种子的Tracker信息，包括：
- * - Tracker URL和工作状态
- * - 连接数、种子数、下载数
- * - Tracker消息和层级信息
+ * 数据源：`/api/v2/torrents/trackers?hash=...`
+ *
+ * 状态码语义（WebUI-API 5.0）：
+ *   0 已禁用（DHT/PeX/LSD 等特殊项）  1 尚未联系  2 正常工作
+ *   3 正在更新                        4 已联系但不可用
+ *
+ * 历史实现把 0 当作「正常工作」、把 4 当作「已禁用」，整体错位一格；
+ * 并且 `working_trackers` 统计用的是 `status === 0`，恒为 0。
  */
+#[IsReadOnly]
+#[IsIdempotent]
 class GetTorrentTrackersTool extends Tool
 {
     /**
      * The tool's description.
      */
-    protected string $description = '获取指定种子的所有Tracker信息，包括URL、状态、连接数等';
+    protected string $description = '获取指定种子的所有 Tracker 信息，包括 URL、状态、连接数、层级与汇总统计';
+
+    /**
+     * The tool's name.
+     */
+    protected string $name = 'get_torrent_trackers';
+
+    /**
+     * The tool's title.
+     */
+    protected string $title = 'Get Torrent Trackers';
 
     /**
      * Handle the tool request.
      */
     public function handle(Request $request): Response
     {
-        $hash = $request->get('hash');
-        $result = $this->execute($hash);
+        $hash = strtolower((string) $request->string('hash'));
 
-        if (!$result['success']) {
-            return Response::error($result['error']);
-        }
-
-        return Response::text(json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-    }
-
-    /**
-     * Get the tool's input schema.
-     *
-     * @return array<string, \Illuminate\JsonSchema\JsonSchema>
-     */
-    public function schema(\Illuminate\JsonSchema\JsonSchema $schema): array
-    {
-        return [
-            'hash' => $schema->string()
-                ->description('种子的SHA1哈希值')
-                ->required(),
-        ];
-    }
-    /**
-     * 获取torrent trackers
-     *
-     * 获取指定种子的所有Tracker信息：
-     * - 返回Tracker URL、状态、连接数等
-     * - 显示每个Tracker的种子和下载数
-     * - 包含Tracker的工作状态信息
-     */
-    private function execute(string $hash): array
-    {
         try {
             $qbittorrent = QbittorrentService::getInstance();
 
-            return $qbittorrent->executeWithAuth(function ($client) use ($hash, $qbittorrent) {
-                // 使用通用的 GET 方法来获取 trackers 信息
+            $payload = $qbittorrent->executeWithAuth(function ($client) use ($qbittorrent, $hash) {
                 $response = $client->torrents()->get('/trackers', ['hash' => $hash]);
 
-                if (!$response->isSuccess()) {
-                    throw new \Exception('无法获取种子Trackers: ' . implode(', ', $response->getErrors()));
+                if (! $response->isSuccess()) {
+                    throw new \Exception('无法获取种子 Trackers: '.implode(', ', $response->getErrors()));
                 }
 
-                $trackersData = $response->getData() ?? [];
-                $result = [];
+                $trackersData = json_decode($response->getRawResponse(), true);
 
-                // 解析响应数据
-                if (is_array($trackersData)) {
-                    foreach ($trackersData as $tracker) {
-                        $result[] = [
-                            'url' => $tracker['url'] ?? '',
-                            'status' => $tracker['status'] ?? 0,
-                            'status_description' => $this->getTrackerStatusDescription($tracker['status'] ?? 0),
-                            'message' => $tracker['msg'] ?? '',
-                            'peers' => $tracker['num_peers'] ?? 0,
-                            'seeds' => $tracker['num_seeds'] ?? 0,
-                            'limit' => $tracker['limit'] ?? 0,
-                            'downloaded' => $tracker['downloaded'] ?? 0,
-                            'tier' => $tracker['tier'] ?? 0,
-                        ];
-                    }
+                if (! is_array($trackersData)) {
+                    throw new \Exception('Tracker 响应不是有效 JSON');
+                }
+
+                $trackers = array_map(static function (array $tracker): array {
+                    $status = (int) ($tracker['status'] ?? -1);
+
+                    return [
+                        'url' => (string) ($tracker['url'] ?? ''),
+                        'status' => $status,
+                        'status_description' => QbittorrentFormatter::trackerStatus($status),
+                        'message' => (string) ($tracker['msg'] ?? ''),
+                        'peers' => (int) ($tracker['num_peers'] ?? 0),
+                        'seeds' => (int) ($tracker['num_seeds'] ?? 0),
+                        'leeches' => (int) ($tracker['num_leeches'] ?? 0),
+                        'downloaded' => (int) ($tracker['num_downloaded'] ?? 0),
+                        'tier' => (int) ($tracker['tier'] ?? -1),
+                        'is_special' => (int) ($tracker['tier'] ?? -1) < 0,
+                    ];
+                }, $trackersData);
+
+                // 按 tier 升序，特殊项（tier=-1 的 DHT/PeX/LSD）排最后
+                usort($trackers, static function (array $a, array $b): int {
+                    $tierA = $a['is_special'] ? PHP_INT_MAX : $a['tier'];
+                    $tierB = $b['is_special'] ? PHP_INT_MAX : $b['tier'];
+
+                    return $tierA <=> $tierB;
+                });
+
+                $byStatus = [];
+                foreach ([0, 1, 2, 3, 4] as $code) {
+                    $byStatus[QbittorrentFormatter::trackerStatus($code)] = 0;
+                }
+                foreach ($trackers as $tracker) {
+                    $byStatus[$tracker['status_description']] = ($byStatus[$tracker['status_description']] ?? 0) + 1;
                 }
 
                 return [
                     'success' => true,
                     'torrent_hash' => $hash,
-                    'trackers' => $result,
-                    'tracker_count' => count($result),
-                    'working_trackers' => count(array_filter($result, fn($t) => $t['status'] === 0)),
+                    'trackers' => $trackers,
+                    'tracker_count' => count($trackers),
+                    'real_tracker_count' => count(array_filter($trackers, static fn (array $t): bool => ! $t['is_special'])),
+                    'working_trackers' => count(array_filter($trackers, static fn (array $t): bool => $t['status'] === 2)),
+                    'status_counts' => $byStatus,
                     'connection_info' => [
                         'server_url' => $qbittorrent->getServerConfig()['base_url'] ?? 'unknown',
                         'username' => $qbittorrent->getServerConfig()['username'] ?? 'unknown',
-                        'connected' => $qbittorrent->getServerConfig()['connected'] ?? false
-                    ]
+                        'connected' => $qbittorrent->getServerConfig()['connected'] ?? false,
+                    ],
                 ];
             });
+
+            return Response::text(json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
         } catch (\Exception $e) {
-            Log::error('获取种子Trackers失败', [
+            Log::error('获取种子 Trackers 失败', [
                 'hash' => $hash,
                 'error' => $e->getMessage(),
                 'trace' => $e->getTraceAsString(),
             ]);
 
-            return [
-                'success' => false,
-                'error' => '获取种子Trackers失败: ' . $e->getMessage()
-            ];
+            return Response::error('获取种子 Trackers 失败: '.$e->getMessage());
         }
     }
 
     /**
-     * 获取Tracker状态描述
+     * Get the tool's input schema.
+     *
+     * @return array<string, JsonSchema>
      */
-    private function getTrackerStatusDescription(int $status): string
+    public function schema(JsonSchema $schema): array
     {
-        return match($status) {
-            0 => 'Tracker正常工作',
-            1 => 'Tracker正在更新',
-            2 => 'Tracker未更新',
-            3 => 'Tracker不可用',
-            4 => 'Tracker已禁用',
-            default => '未知状态'
-        };
+        return [
+            'hash' => $schema->string('种子的40位哈希值')
+                ->description('要查询 Tracker 的种子哈希值（40位十六进制字符）')
+                ->pattern('^[a-fA-F0-9]{40}$')
+                ->required(),
+        ];
     }
 }

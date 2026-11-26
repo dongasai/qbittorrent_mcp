@@ -2,143 +2,151 @@
 
 namespace App\Services\Mcp\Tools;
 
+use App\Services\Mcp\Tools\Support\QbittorrentFormatter;
 use App\Services\QbittorrentService;
-use Laravel\Mcp\Server\Tool;
+use Illuminate\JsonSchema\JsonSchema;
+use Illuminate\Support\Facades\Log;
 use Laravel\Mcp\Request;
 use Laravel\Mcp\Response;
-use Illuminate\Support\Facades\Log;
+use Laravel\Mcp\Server\Tool;
+use Laravel\Mcp\Server\Tools\Annotations\IsIdempotent;
+use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 
 /**
- * 获取种子片段状态工具
+ * qBittorrent 获取种子分片状态工具
  *
- * 专门用于获取指定种子的片段状态信息，包括：
- * - 每个片段的下载状态
- * - 支持范围查询以处理大型种子
+ * 数据源：`/api/v2/torrents/pieceStates?hash=...`，返回与分片数等长的整数数组。
+ *
+ * 分片状态码语义：0 未下载 / 1 下载中 / 2 已下载。
+ *
+ * 历史实现把 `=== '1'`（字符串）当作「已下载」，于是 downloaded_pieces 恒为 0；
+ * 即使换成 int 1 也仍然错——1 是「下载中」，已下载是 2。
+ *
+ * 注意：下载完整度请以 /torrents/info 的 progress 或 /properties 的
+ * pieces_have/pieces_num 为准；pieceStates 反映的是引擎内部分片状态，
+ * 刚完成种子的分片会全部处于 2。
  */
+#[IsReadOnly]
+#[IsIdempotent]
 class GetTorrentPieceStatesTool extends Tool
 {
     /**
      * The tool's description.
      */
-    protected string $description = '获取指定种子的片段状态信息，支持分页查询';
+    protected string $description = '获取指定种子的分片状态信息（0 未下载 / 1 下载中 / 2 已下载），支持分页';
+
+    /**
+     * The tool's name.
+     */
+    protected string $name = 'get_torrent_piece_states';
+
+    /**
+     * The tool's title.
+     */
+    protected string $title = 'Get Torrent Piece States';
 
     /**
      * Handle the tool request.
      */
     public function handle(Request $request): Response
     {
-        $hash = $request->get('hash');
-        $limit = $request->get('limit');
-        $offset = $request->get('offset', 0);
+        $hash = strtolower((string) $request->string('hash'));
+        $limit = $request->integer('limit');
+        $offset = $request->integer('offset');
 
-        $result = $this->execute($hash, $limit, $offset);
-
-        if (!$result['success']) {
-            return Response::error($result['error']);
-        }
-
-        return Response::text(json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-    }
-
-    /**
-     * Get the tool's input schema.
-     *
-     * @return array<string, \Illuminate\JsonSchema\JsonSchema>
-     */
-    public function schema(\Illuminate\JsonSchema\JsonSchema $schema): array
-    {
-        return [
-            'hash' => $schema->string()
-                ->description('种子的SHA1哈希值')
-                ->required(),
-            'limit' => $schema->integer()
-                ->description('返回片段数量的限制（可选）'),
-            'offset' => $schema->integer()
-                ->description('偏移量，默认为0（可选）'),
-        ];
-    }
-
-    /**
-     * 获取torrent片段状态
-     *
-     * 获取指定种子的片段状态信息：
-     * - 显示每个片段的下载状态
-     * - 支持范围查询以处理大型种子
-     */
-    private function execute(string $hash, ?int $limit = null, ?int $offset = 0): array
-    {
         try {
             $qbittorrent = QbittorrentService::getInstance();
 
-            return $qbittorrent->executeWithAuth(function ($client) use ($hash, $limit, $offset, $qbittorrent) {
-                // 使用通用的 GET 方法来获取 piece states 信息
+            $payload = $qbittorrent->executeWithAuth(function ($client) use ($qbittorrent, $hash, $limit, $offset) {
                 $response = $client->torrents()->get('/pieceStates', ['hash' => $hash]);
 
-                if (!$response->isSuccess()) {
-                    throw new \Exception('无法获取种子片段状态: ' . implode(', ', $response->getErrors()));
+                if (! $response->isSuccess()) {
+                    throw new \Exception('无法获取种子分片状态: '.implode(', ', $response->getErrors()));
                 }
 
-                $pieceStatesData = $response->getData();
-                $pieces = [];
+                $states = json_decode($response->getRawResponse(), true);
 
-                // 解析响应数据，通常返回的是字符串形式的0和1序列
-                if (is_string($pieceStatesData)) {
-                    $states = str_split($pieceStatesData);
-                    foreach ($states as $index => $state) {
-                        $pieces[] = [
-                            'index' => $index,
-                            'state' => (int)$state,
-                            'downloaded' => $state === '1',
-                        ];
-                    }
-                } elseif (is_array($pieceStatesData)) {
-                    foreach ($pieceStatesData as $index => $state) {
-                        $pieces[] = [
-                            'index' => $index,
-                            'state' => is_bool($state) ? ($state ? 1 : 0) : $state,
-                            'downloaded' => $state === true || $state === 1,
-                        ];
-                    }
+                if (! is_array($states)) {
+                    throw new \Exception('分片状态响应不是有效 JSON 数组');
                 }
 
-                // 应用分页
-                $totalPieces = count($pieces);
-                if ($limit !== null) {
+                $allPieces = [];
+                foreach (array_values($states) as $index => $state) {
+                    $code = (int) $state;
+                    $allPieces[] = [
+                        'index' => $index,
+                        'state' => $code,
+                        'state_description' => QbittorrentFormatter::pieceState($code),
+                        'downloaded' => $code === 2,
+                    ];
+                }
+
+                $counts = [
+                    'not_downloaded' => count(array_filter($allPieces, static fn (array $p): bool => $p['state'] === 0)),
+                    'downloading' => count(array_filter($allPieces, static fn (array $p): bool => $p['state'] === 1)),
+                    'already_downloaded' => count(array_filter($allPieces, static fn (array $p): bool => $p['state'] === 2)),
+                ];
+
+                $totalPieces = count($allPieces);
+
+                $pieces = $allPieces;
+                if ($limit > 0) {
                     $pieces = array_slice($pieces, $offset, $limit);
+                } elseif ($offset > 0) {
+                    $pieces = array_slice($pieces, $offset);
                 }
-
-                $downloadedCount = count(array_filter($pieces, fn($p) => $p['downloaded']));
 
                 return [
                     'success' => true,
                     'torrent_hash' => $hash,
                     'pieces' => $pieces,
                     'total_pieces' => $totalPieces,
-                    'downloaded_pieces' => $downloadedCount,
-                    'downloaded_percentage' => $totalPieces > 0 ? round(($downloadedCount / $totalPieces) * 100, 2) . '%' : '0%',
+                    'piece_state_counts' => $counts,
+                    'downloaded_pieces' => $counts['already_downloaded'],
+                    'downloaded_percentage' => $totalPieces > 0 ? round($counts['already_downloaded'] / $totalPieces * 100, 2).'%' : '0%',
                     'pagination' => [
-                        'limit' => $limit,
+                        'limit' => $limit > 0 ? $limit : null,
                         'offset' => $offset,
-                        'returned_count' => count($pieces)
+                        'returned_count' => count($pieces),
                     ],
                     'connection_info' => [
                         'server_url' => $qbittorrent->getServerConfig()['base_url'] ?? 'unknown',
                         'username' => $qbittorrent->getServerConfig()['username'] ?? 'unknown',
-                        'connected' => $qbittorrent->getServerConfig()['connected'] ?? false
-                    ]
+                        'connected' => $qbittorrent->getServerConfig()['connected'] ?? false,
+                    ],
                 ];
             });
+
+            return Response::text(json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
         } catch (\Exception $e) {
-            Log::error('获取种子片段状态失败', [
+            Log::error('获取种子分片状态失败', [
                 'hash' => $hash,
                 'error' => $e->getMessage(),
                 'trace' => $e->getTraceAsString(),
             ]);
 
-            return [
-                'success' => false,
-                'error' => '获取种子片段状态失败: ' . $e->getMessage()
-            ];
+            return Response::error('获取种子分片状态失败: '.$e->getMessage());
         }
+    }
+
+    /**
+     * Get the tool's input schema.
+     *
+     * @return array<string, JsonSchema>
+     */
+    public function schema(JsonSchema $schema): array
+    {
+        return [
+            'hash' => $schema->string('种子的40位哈希值')
+                ->description('要查询分片状态的种子哈希值（40位十六进制字符）')
+                ->pattern('^[a-fA-F0-9]{40}$')
+                ->required(),
+            'limit' => $schema->integer('返回片段数量的限制')
+                ->description('返回片段数量的限制（可选，不传表示全部）')
+                ->min(1),
+            'offset' => $schema->integer('偏移量')
+                ->description('偏移量，默认为0（可选）')
+                ->min(0),
+        ];
     }
 }

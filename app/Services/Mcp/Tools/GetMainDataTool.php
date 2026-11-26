@@ -2,6 +2,7 @@
 
 namespace App\Services\Mcp\Tools;
 
+use App\Services\Mcp\Tools\Support\QbittorrentFormatter;
 use App\Services\QbittorrentService;
 use Illuminate\JsonSchema\JsonSchema;
 use Illuminate\Support\Facades\Log;
@@ -12,14 +13,14 @@ use Laravel\Mcp\Server\Tools\Annotations\IsIdempotent;
 use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 
 /**
- * qBittorrent 获取主要数据工具
+ * qBittorrent 全局传输统计工具
  *
- * 获取 qBittorrent 的全局传输信息和统计数据，包括：
- * - 实时下载/上传速度
- * - 全局速度限制设置
- * - 累计下载/上传数据量
- * - 连接状态和节点信息
- * - 格式化的可读数据展示
+ * 数据源：`/api/v2/transfer/info` + `/api/v2/sync/maindata` 的 server_state
+ * （前者给实时速度与限制，后者补齐 alltime_dl/ul、free_space_on_disk、
+ * use_alt_speed_limits、total_peer_connections、refresh_interval 等）。
+ *
+ * 历史实现把 `dht_nodes` 当成「已连接 peers」输出（connected_peers），
+ * 语义完全不对；5.x 里真正的全局 peer 连接数是 server_state.total_peer_connections。
  */
 #[IsReadOnly]
 #[IsIdempotent]
@@ -28,7 +29,7 @@ class GetMainDataTool extends Tool
     /**
      * The tool's description.
      */
-    protected string $description = '获取 qBittorrent 的全局传输信息和统计数据，包括速度、限制、数据量和连接状态';
+    protected string $description = '获取 qBittorrent 的全局传输信息和统计数据，包括实时速度、限制、累计流量、磁盘空间和连接状态';
 
     /**
      * The tool's name.
@@ -47,8 +48,9 @@ class GetMainDataTool extends Tool
      */
     public function schema(JsonSchema $schema): array
     {
-        // 此工具不需要输入参数
-        return [];
+        return [
+            // 此工具不需要输入参数
+        ];
     }
 
     /**
@@ -56,13 +58,12 @@ class GetMainDataTool extends Tool
      */
     public function handle(Request $request): Response
     {
-        // 此工具不需要输入参数，但需要声明 request 参数以符合接口规范
         unset($request);
+
         try {
             $qbittorrent = QbittorrentService::getInstance();
 
-            $mainData = $qbittorrent->executeWithAuth(function ($client) use ($qbittorrent) {
-                // 获取全局传输信息
+            $payload = $qbittorrent->executeWithAuth(function ($client) use ($qbittorrent) {
                 $transferInfoRequest = \PhpQbittorrent\Request\Transfer\GetGlobalTransferInfoRequest::create();
                 $transferInfoResponse = $client->transfer()->getGlobalTransferInfo($transferInfoRequest);
 
@@ -70,46 +71,64 @@ class GetMainDataTool extends Tool
                     throw new \Exception('无法获取全局传输信息: '.implode(', ', $transferInfoResponse->getErrors()));
                 }
 
-                $transferData = $transferInfoResponse->getData();
+                $info = $transferInfoResponse->getData();
+
+                $serverState = [];
+                try {
+                    $syncResponse = $client->getTransport()->get('/api/v2/sync/maindata', ['rid' => 0]);
+
+                    if ($syncResponse->isSuccess()) {
+                        $serverState = $syncResponse->getJson()['server_state'] ?? [];
+                    }
+                } catch (\Exception $e) {
+                    Log::warning('无法读取 sync/maindata 的 server_state', ['error' => $e->getMessage()]);
+                }
+
+                $pick = static fn (string $key): mixed => $info[$key] ?? $serverState[$key] ?? null;
+
+                $downloadSpeed = (int) ($pick('dl_info_speed') ?? 0);
+                $uploadSpeed = (int) ($pick('up_info_speed') ?? 0);
+                $downloadLimit = (int) ($pick('dl_rate_limit') ?? 0);
+                $uploadLimit = (int) ($pick('up_rate_limit') ?? 0);
+                $sessionDownloaded = (int) ($pick('dl_info_data') ?? 0);
+                $sessionUploaded = (int) ($pick('up_info_data') ?? 0);
+                $allTimeDownloaded = (int) ($serverState['alltime_dl'] ?? 0);
+                $allTimeUploaded = (int) ($serverState['alltime_ul'] ?? 0);
+                $freeSpace = (int) ($serverState['free_space_on_disk'] ?? 0);
 
                 return [
                     'transfer_info' => [
-                        // 速度信息
-                        'download_speed' => $transferData['dl_info_speed'] ?? 0,
-                        'upload_speed' => $transferData['up_info_speed'] ?? 0,
-
-                        // 限制信息
-                        'download_limit' => $transferData['dl_rate_limit'] ?? 0,
-                        'upload_limit' => $transferData['up_rate_limit'] ?? 0,
-
-                        // 传输统计
-                        'total_downloaded' => $transferData['dl_info_data'] ?? 0,
-                        'total_uploaded' => $transferData['up_info_data'] ?? 0,
-
-                        // 连接信息
-                        'connection_status' => $transferData['connection_status'] ?? 'unknown',
-                        'connected_peers' => $transferData['dht_nodes'] ?? 0,
-                        'dht_nodes' => $transferData['dht_nodes'] ?? 0,
-
-                        // 外部地址信息
-                        'last_external_address_v4' => $transferData['last_external_address_v4'] ?? '',
-                        'last_external_address_v6' => $transferData['last_external_address_v6'] ?? '',
+                        'download_speed' => $downloadSpeed,
+                        'upload_speed' => $uploadSpeed,
+                        'download_limit' => $downloadLimit,
+                        'upload_limit' => $uploadLimit,
+                        'session_downloaded' => $sessionDownloaded,
+                        'session_uploaded' => $sessionUploaded,
+                        'alltime_downloaded' => $allTimeDownloaded,
+                        'alltime_uploaded' => $allTimeUploaded,
+                        'free_space_on_disk' => $freeSpace,
+                        'global_ratio' => $serverState['global_ratio'] ?? null,
+                        'connection_status' => $info['connection_status'] ?? 'unknown',
+                        'dht_nodes' => (int) ($pick('dht_nodes') ?? 0),
+                        // 真正的全局 peer 连接数在 server_state 里，不是 dht_nodes
+                        'total_peer_connections' => (int) ($serverState['total_peer_connections'] ?? 0),
+                        'use_alt_speed_limits' => (bool) ($serverState['use_alt_speed_limits'] ?? false),
+                        'queueing' => (bool) ($serverState['queueing'] ?? false),
+                        'refresh_interval_ms' => (int) ($serverState['refresh_interval'] ?? 0),
+                        'last_external_address_v4' => (string) ($pick('last_external_address_v4') ?? ''),
+                        'last_external_address_v6' => (string) ($pick('last_external_address_v6') ?? ''),
                     ],
-
-                    // 格式化的速度信息（便于阅读）
-                    'formatted_speeds' => [
-                        'download_speed' => $this->formatBytes($transferData['dl_info_speed'] ?? 0).'/s',
-                        'upload_speed' => $this->formatBytes($transferData['up_info_speed'] ?? 0).'/s',
-                        'download_limit' => ($transferData['dl_rate_limit'] ?? 0) > 0 ? $this->formatBytes($transferData['dl_rate_limit']).'/s' : '无限制',
-                        'upload_limit' => ($transferData['up_rate_limit'] ?? 0) > 0 ? $this->formatBytes($transferData['up_rate_limit']).'/s' : '无限制',
+                    'formatted' => [
+                        'download_speed' => QbittorrentFormatter::speed($downloadSpeed),
+                        'upload_speed' => QbittorrentFormatter::speed($uploadSpeed),
+                        'download_limit' => QbittorrentFormatter::speedLimit($downloadLimit),
+                        'upload_limit' => QbittorrentFormatter::speedLimit($uploadLimit),
+                        'session_downloaded' => QbittorrentFormatter::bytes($sessionDownloaded),
+                        'session_uploaded' => QbittorrentFormatter::bytes($sessionUploaded),
+                        'alltime_downloaded' => QbittorrentFormatter::bytes($allTimeDownloaded),
+                        'alltime_uploaded' => QbittorrentFormatter::bytes($allTimeUploaded),
+                        'free_space_on_disk' => QbittorrentFormatter::bytes($freeSpace),
                     ],
-
-                    // 格式化的数据量信息
-                    'formatted_data' => [
-                        'total_downloaded' => $this->formatBytes($transferData['dl_info_data'] ?? 0),
-                        'total_uploaded' => $this->formatBytes($transferData['up_info_data'] ?? 0),
-                    ],
-
                     'connection_info' => [
                         'server_url' => $qbittorrent->getServerConfig()['base_url'] ?? 'unknown',
                         'username' => $qbittorrent->getServerConfig()['username'] ?? 'unknown',
@@ -118,8 +137,7 @@ class GetMainDataTool extends Tool
                 ];
             });
 
-            return Response::text(json_encode($mainData, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-
+            return Response::text(json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
         } catch (\Exception $e) {
             Log::error('获取主要数据失败', [
                 'error' => $e->getMessage(),
@@ -128,21 +146,5 @@ class GetMainDataTool extends Tool
 
             return Response::error('获取主要数据失败: '.$e->getMessage());
         }
-    }
-
-    /**
-     * 格式化字节数为可读格式
-     */
-    private function formatBytes(int $bytes): string
-    {
-        $units = ['B', 'KB', 'MB', 'GB', 'TB'];
-        $unitIndex = 0;
-
-        while ($bytes >= 1024 && $unitIndex < count($units) - 1) {
-            $bytes /= 1024;
-            $unitIndex++;
-        }
-
-        return round($bytes, 2).' '.$units[$unitIndex];
     }
 }

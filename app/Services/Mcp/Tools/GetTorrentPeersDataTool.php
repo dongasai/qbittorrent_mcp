@@ -2,6 +2,8 @@
 
 namespace App\Services\Mcp\Tools;
 
+use App\Services\Mcp\Tools\Support\QbittorrentFormatter;
+use App\Services\Mcp\Tools\Support\TorrentMapper;
 use App\Services\QbittorrentService;
 use Illuminate\JsonSchema\JsonSchema;
 use Illuminate\Support\Facades\Log;
@@ -12,14 +14,17 @@ use Laravel\Mcp\Server\Tools\Annotations\IsIdempotent;
 use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 
 /**
- * qBittorrent 获取种子节点数据工具
+ * qBittorrent 获取种子节点（Peer）数据工具
  *
- * 获取指定种子的 Peers 连接信息，包括：
- * - Peer 列表和详细信息
- * - 连接状态和标志位
- * - 客户端信息和来源
- * - 传输统计和进度
- * - 汇总统计数据
+ * 数据源是 Sync API 的 `/api/v2/sync/torrentPeers?hash=...&rid=0`。
+ *
+ * 历史实现打的是 `/api/v2/torrents/peers`，该端点不存在（实测固定 404），
+ * 因此这个工具此前 100% 失败。另外 Sync API 返回的是
+ *   { rid, full_update, show_flags, peers: { "1.2.3.4:6881": {...} } }
+ * 而不是数组，逐个元素取 `$peer['flags']` 的写法也不成立。
+ *
+ * qBittorrent 5.x 的 flags 是 "D U H X P" 这类字母串，并带 flags_desc 中文图例，
+ * 不是整数位掩码——这里两种都接住。
  */
 #[IsReadOnly]
 #[IsIdempotent]
@@ -28,7 +33,7 @@ class GetTorrentPeersDataTool extends Tool
     /**
      * The tool's description.
      */
-    protected string $description = '获取指定种子的 Peers 连接信息，包括节点列表、连接状态、客户端信息和传输统计';
+    protected string $description = '获取指定种子的 Peer 连接信息，包括节点列表、客户端、连接类型、传输速度和进度统计';
 
     /**
      * The tool's name.
@@ -48,7 +53,10 @@ class GetTorrentPeersDataTool extends Tool
     public function schema(JsonSchema $schema): array
     {
         return [
-            'hash' => $schema->string('种子的40位哈希值'),
+            'hash' => $schema->string('种子的40位哈希值')
+                ->description('要查询 Peers 的种子哈希值（40位十六进制字符）')
+                ->pattern('^[a-fA-F0-9]{40}$')
+                ->required(),
         ];
     }
 
@@ -57,123 +65,106 @@ class GetTorrentPeersDataTool extends Tool
      */
     public function handle(Request $request): Response
     {
-        $hash = $request->string('hash');
+        $hash = strtolower((string) $request->string('hash'));
 
         try {
             $qbittorrent = QbittorrentService::getInstance();
 
-            $peersData = $qbittorrent->executeWithAuth(function ($client) use ($qbittorrent, $hash) {
-                // 获取种子列表以验证种子存在
-                // 获取种子列表以验证种子存在
-                $torrentsRequest = \PhpQbittorrent\Request\Torrent\GetTorrentsRequest::create();
-                $torrentsRequest->setHashes([(string) $hash]);
-                $torrentsResponse = $client->torrents()->getTorrents($torrentsRequest);
+            $payload = $qbittorrent->executeWithAuth(function ($client) use ($hash) {
+                // 先校验种子存在（torrentPeers 对不存在的 hash 也返回 404，但信息更含糊）
+                $listResponse = $client->torrents()->get('/info', ['hashes' => $hash]);
 
-                if (! $torrentsResponse->isSuccess() || $torrentsResponse->getTorrents()->isEmpty()) {
-                    throw new \Exception("种子不存在或无法访问: {$hash}");
+                if (! $listResponse->isSuccess()) {
+                    throw new \Exception('无法获取种子信息: '.implode(', ', $listResponse->getErrors()));
                 }
 
-                $torrent = $torrentsResponse->getTorrents()->first();
+                $rows = json_decode($listResponse->getRawResponse(), true);
+                $torrent = null;
 
-                // 直接调用 API 端点获取 Peers 数据
-                $response = $client->torrents()->get('/peers', ['hash' => $hash]);
-
-                if (! $response->isSuccess()) {
-                    throw new \Exception('无法获取 Peers 数据: '.implode(', ', $response->getErrors()));
+                foreach ((array) $rows as $row) {
+                    if (isset($row['hash']) && strtolower((string) $row['hash']) === $hash) {
+                        $torrent = $row;
+                        break;
+                    }
                 }
 
-                $peers = json_decode($response->getRawResponse(), true);
-
-                // 处理 Peers 数据
-                $peerData = [];
-                foreach ($peers as $peer) {
-                    $flags = $peer['flags'] ?? 0;
-                    $peerData[] = [
-                        'ip' => $peer['ip'] ?? '',
-                        'port' => $peer['port'] ?? 0,
-                        'client' => $peer['client'] ?? '',
-                        'progress' => $peer['progress'] ?? 0,
-                        'progress_percentage' => round(($peer['progress'] ?? 0) * 100, 2).'%',
-                        'download_speed' => $peer['dl_speed'] ?? 0,
-                        'upload_speed' => $peer['up_speed'] ?? 0,
-                        'formatted_download_speed' => $this->formatBytes($peer['dl_speed'] ?? 0).'/s',
-                        'formatted_upload_speed' => $this->formatBytes($peer['up_speed'] ?? 0).'/s',
-                        'downloaded' => $peer['downloaded'] ?? 0,
-                        'uploaded' => $peer['uploaded'] ?? 0,
-                        'formatted_downloaded' => $this->formatBytes($peer['downloaded'] ?? 0),
-                        'formatted_uploaded' => $this->formatBytes($peer['uploaded'] ?? 0),
-                        'connection_status' => $peer['connection'] ?? '',
-                        'flags' => [
-                            'interesting' => ($flags & 0x02) !== 0,
-                            'choked' => ($flags & 0x01) !== 0,
-                            'remote_choked' => ($flags & 0x10) !== 0,
-                            'remote_interested' => ($flags & 0x08) !== 0,
-                        ],
-                        'source' => $peer['source'] ?? '',
-                        'relevance' => $peer['relevance'] ?? 0,
-                    ];
+                if ($torrent === null) {
+                    throw new \Exception("未找到哈希为 {$hash} 的种子");
                 }
+
+                // Sync API 在 /api/v2/sync 下，TorrentAPI 的 getBasePath 是
+                // /api/v2/torrents，不能复用它，必须直接用传输层。
+                $transport = $client->getTransport();
+                $transportResponse = $transport->get('/api/v2/sync/torrentPeers', [
+                    'hash' => $hash,
+                    'rid' => 0,
+                ]);
+
+                if (! $transportResponse->isSuccess()) {
+                    throw new \Exception('无法获取 Peers 数据: HTTP '.$transportResponse->getStatusCode());
+                }
+
+                $data = $transportResponse->getJson() ?? [];
+                $peerMap = is_array($data['peers'] ?? null) ? $data['peers'] : [];
+
+                $peers = [];
+
+                foreach ($peerMap as $address => $peer) {
+                    if (! is_array($peer)) {
+                        continue;
+                    }
+
+                    $peers[] = TorrentMapper::peerRow((string) $address, $peer);
+                }
+
+                $downloadSum = array_sum(array_column($peers, 'download_speed'));
+                $uploadSum = array_sum(array_column($peers, 'upload_speed'));
 
                 return [
                     'torrent_info' => [
-                        'hash' => $hash,
-                        'name' => $torrent->getName() ?? '',
-                        'size' => $torrent->getSize() ?? 0,
-                        'formatted_size' => $this->formatBytes($torrent->getSize() ?? 0),
-                        'state' => $torrent->getState() ?? '',
+                        'hash' => (string) ($torrent['hash'] ?? $hash),
+                        'name' => (string) ($torrent['name'] ?? ''),
+                        'size' => (int) ($torrent['size'] ?? 0),
+                        'formatted_size' => QbittorrentFormatter::bytes($torrent['size'] ?? 0),
+                        'state' => (string) ($torrent['state'] ?? ''),
+                        'progress' => QbittorrentFormatter::normalizeFraction($torrent['progress'] ?? 0),
+                        'progress_percentage' => QbittorrentFormatter::percent($torrent['progress'] ?? 0),
                     ],
                     'peers_data' => [
-                        'total_peers' => count($peerData),
-                        'active_peers' => count(array_filter($peerData, fn ($p) => ! ($p['flags']['choked']))),
-                        'completed_peers' => count(array_filter($peerData, fn ($p) => $p['progress'] >= 1000)),
-                        'peers' => $peerData,
+                        'total_peers' => count($peers),
+                        'seeding_peers' => count(array_filter($peers, static fn (array $p): bool => $p['progress'] >= 1.0)),
+                        'peers' => $peers,
                     ],
                     'statistics' => [
-                        'total_download_sum' => array_sum(array_column($peerData, 'download_speed')),
-                        'total_upload_sum' => array_sum(array_column($peerData, 'upload_speed')),
-                        'formatted_download_sum' => $this->formatBytes(array_sum(array_column($peerData, 'download_speed'))).'/s',
-                        'formatted_upload_sum' => $this->formatBytes(array_sum(array_column($peerData, 'upload_speed'))).'/s',
-                        'total_downloaded' => array_sum(array_column($peerData, 'downloaded')),
-                        'total_uploaded' => array_sum(array_column($peerData, 'uploaded')),
-                        'formatted_total_downloaded' => $this->formatBytes(array_sum(array_column($peerData, 'downloaded'))),
-                        'formatted_total_uploaded' => $this->formatBytes(array_sum(array_column($peerData, 'uploaded'))),
-                        'average_progress' => count($peerData) > 0 ? array_sum(array_column($peerData, 'progress')) / count($peerData) : 0,
-                        'average_progress_percentage' => count($peerData) > 0 ? round(array_sum(array_column($peerData, 'progress')) / count($peerData) * 100, 2).'%' : '0%',
+                        'total_download_speed' => $downloadSum,
+                        'formatted_download_sum' => QbittorrentFormatter::speed($downloadSum),
+                        'total_upload_speed' => $uploadSum,
+                        'formatted_upload_sum' => QbittorrentFormatter::speed($uploadSum),
+                        'total_downloaded' => array_sum(array_column($peers, 'downloaded')),
+                        'total_uploaded' => array_sum(array_column($peers, 'uploaded')),
+                        'formatted_total_downloaded' => QbittorrentFormatter::bytes(array_sum(array_column($peers, 'downloaded'))),
+                        'formatted_total_uploaded' => QbittorrentFormatter::bytes(array_sum(array_column($peers, 'uploaded'))),
+                        'average_progress' => count($peers) > 0 ? array_sum(array_column($peers, 'progress')) / count($peers) : 0.0,
                     ],
+                    'full_update' => (bool) ($data['full_update'] ?? false),
+                    'rid' => (int) ($data['rid'] ?? 0),
                     'connection_info' => [
-                        'server_url' => $qbittorrent->getServerConfig()['base_url'] ?? 'unknown',
-                        'username' => $qbittorrent->getServerConfig()['username'] ?? 'unknown',
-                        'connected' => $qbittorrent->getServerConfig()['connected'] ?? false,
+                        'server_url' => QbittorrentService::getInstance()->getServerConfig()['base_url'] ?? 'unknown',
+                        'username' => QbittorrentService::getInstance()->getServerConfig()['username'] ?? 'unknown',
+                        'connected' => QbittorrentService::getInstance()->getServerConfig()['connected'] ?? false,
                     ],
                 ];
             });
 
-            return Response::text(json_encode($peersData, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-
+            return Response::text(json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
         } catch (\Exception $e) {
             Log::error('获取种子节点数据失败', [
+                'hash' => $hash,
                 'error' => $e->getMessage(),
-                'torrent_hash' => $hash ?? 'unknown',
                 'trace' => $e->getTraceAsString(),
             ]);
 
             return Response::error('获取种子节点数据失败: '.$e->getMessage());
         }
-    }
-
-    /**
-     * 格式化字节数为可读格式
-     */
-    private function formatBytes(int $bytes): string
-    {
-        $units = ['B', 'KB', 'MB', 'GB', 'TB'];
-        $unitIndex = 0;
-
-        while ($bytes >= 1024 && $unitIndex < count($units) - 1) {
-            $bytes /= 1024;
-            $unitIndex++;
-        }
-
-        return round($bytes, 2).' '.$units[$unitIndex];
     }
 }

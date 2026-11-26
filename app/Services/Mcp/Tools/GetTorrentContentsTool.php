@@ -2,125 +2,132 @@
 
 namespace App\Services\Mcp\Tools;
 
+use App\Services\Mcp\Tools\Support\QbittorrentFormatter;
+use App\Services\Mcp\Tools\Support\TorrentMapper;
+use App\Services\Mcp\Tools\Support\TorrentQueryRules;
 use App\Services\QbittorrentService;
+use Illuminate\JsonSchema\JsonSchema;
 use Illuminate\Support\Facades\Log;
 use Laravel\Mcp\Request;
 use Laravel\Mcp\Response;
 use Laravel\Mcp\Server\Tool;
+use Laravel\Mcp\Server\Tools\Annotations\IsIdempotent;
+use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 
 /**
- * 获取种子内容工具
+ * qBittorrent 获取种子内容（文件列表）工具
  *
- * 专门用于获取指定种子的文件列表信息，包括：
- * - 种子包含的所有文件
- * - 文件大小、进度、优先级等
- * - 支持大种子的分页查询
+ * 数据源：`/api/v2/torrents/files?hash=...`
+ *
+ * `/files` 的 progress 是 0..1 小数（官方文档写 "percentage/100"）。历史实现
+ * 按百分数处理（`progress / 100` 当小数、`round(progress, 2)` 当百分比），
+ * 导致整体进度算小 100 倍：67.42 GB / 实为 18.77% 的种子被报成 0.19%。
  */
+#[IsReadOnly]
+#[IsIdempotent]
 class GetTorrentContentsTool extends Tool
 {
     /**
      * The tool's description.
      */
-    protected string $description = '获取指定种子的文件列表信息，包括大小、进度、优先级等';
+    protected string $description = '获取指定种子的文件列表信息，包括每个文件的大小、进度、优先级，以及整体进度汇总。默认按大小从大到小排序，支持 sort/reverse 自定义排序与 limit/offset 分页（先排序后分页）';
+
+    /**
+     * The tool's name.
+     */
+    protected string $name = 'get_torrent_contents';
+
+    /**
+     * The tool's title.
+     */
+    protected string $title = 'Get Torrent Contents';
 
     /**
      * Handle the tool request.
      */
     public function handle(Request $request): Response
     {
-        $hash = $request->get('hash');
-        $limit = $request->get('limit');
-        $offset = $request->get('offset', 0);
+        $hash = strtolower((string) $request->string('hash'));
+        $limit = $request->integer('limit');
+        $offset = $request->integer('offset');
 
-        $result = $this->execute($hash, $limit, $offset);
+        // 区分「没传」和「显式传」：没传 sort/reverse 时默认按大小降序（文件从大到小）
+        $args = $request->all();
+        $sortParam = array_key_exists('sort', $args) ? trim((string) $request->string('sort')) : null;
+        $reverseParam = array_key_exists('reverse', $args) ? $request->boolean('reverse') : null;
 
-        if (! $result['success']) {
-            return Response::error($result['error']);
+        $sorting = TorrentQueryRules::resolveFileSort($sortParam, $reverseParam);
+        $sort = $sorting['sort'];
+        $reverse = $sorting['reverse'];
+
+        $sortError = TorrentQueryRules::validateFileSort($sort);
+
+        if ($sortError !== null) {
+            return Response::error('获取种子内容失败: '.$sortError);
         }
 
-        return Response::text(json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-    }
-
-    /**
-     * Get the tool's input schema.
-     *
-     * @return array<string, \Illuminate\JsonSchema\JsonSchema>
-     */
-    public function schema(\Illuminate\JsonSchema\JsonSchema $schema): array
-    {
-        return [
-            'hash' => $schema->string()
-                ->description('种子的SHA1哈希值')
-                ->required(),
-            'limit' => $schema->integer()
-                ->description('返回文件数量的限制（可选）'),
-            'offset' => $schema->integer()
-                ->description('偏移量，默认为0（可选）'),
-        ];
-    }
-
-    /**
-     * 获取种子内容
-     *
-     * 获取指定种子的文件列表信息：
-     * - 返回种子包含的所有文件
-     * - 显示文件大小、进度、优先级等
-     * - 支持大种子的分页查询
-     */
-    private function execute(string $hash, ?int $limit = null, ?int $offset = 0): array
-    {
         try {
             $qbittorrent = QbittorrentService::getInstance();
 
-            return $qbittorrent->executeWithAuth(function (\PhpQbittorrent\Client $client) use ($hash, $limit, $offset, $qbittorrent) {
-                // 使用现有的 getTorrentFiles 方法
-                $files = $client->torrents()->getTorrentFiles($hash);
-                $result = [];
-                $totalSize = 0;
-                $totalDownloaded = 0;
+            $payload = $qbittorrent->executeWithAuth(function ($client) use ($qbittorrent, $hash, $limit, $offset, $sort, $reverse, $sorting) {
+                $rawFiles = $client->torrents()->getTorrentFiles($hash);
 
-                foreach ($files as $file) {
-                    $fileData = [
-                        'index' => $file['index'] ?? 0,
-                        'name' => $file['name'] ?? '',
-                        'size' => $file['size'] ?? 0,
-                        'formatted_size' => $this->formatBytes($file['size'] ?? 0),
-                        'progress' => ($file['progress'] ?? 0) / 100, // API 返回的是百分比，转换为小数
-                        'progress_percentage' => round($file['progress'] ?? 0, 2).'%',
-                        'priority' => $file['priority'] ?? 1,
-                        'priority_description' => $this->getPriorityDescription($file['priority'] ?? 1),
-                        'is_seed' => ($file['progress'] ?? 0) >= 100,
-                        'piece_range' => $file['piece_range'] ?? '',
-                        'availability' => $file['availability'] ?? 0,
-                        'path' => dirname($file['name'] ?? ''),
-                        'filename' => basename($file['name'] ?? ''),
-                    ];
-
-                    $result[] = $fileData;
-                    $totalSize += $file['size'] ?? 0;
-                    $totalDownloaded += ($file['size'] ?? 0) * (($file['progress'] ?? 0) / 100);
+                if (! is_array($rawFiles)) {
+                    throw new \Exception('文件列表响应不是有效 JSON');
                 }
 
-                // 应用分页
+                $totalSize = 0;
+                $totalDownloaded = 0.0;
+                $completedFiles = 0;
+                $files = [];
+
+                foreach ($rawFiles as $file) {
+                    $row = TorrentMapper::fileRow($file);
+                    $files[] = $row;
+
+                    $totalSize += $row['size'];
+                    $totalDownloaded += $row['size'] * $row['progress'];
+
+                    if ($row['progress'] >= 1.0) {
+                        $completedFiles++;
+                    }
+                }
+
                 $totalFiles = count($files);
-                if ($limit !== null) {
-                    $result = array_slice($result, $offset, $limit);
+
+                // 先排序再分页：反过来的话会把前 N 个文件排序，等于随机取样
+                if ($sort !== '') {
+                    $files = TorrentQueryRules::sortFiles($files, $sort, $reverse);
+                }
+
+                if ($limit > 0) {
+                    $files = array_slice($files, $offset, $limit);
+                } elseif ($offset > 0) {
+                    $files = array_slice($files, $offset);
                 }
 
                 return [
                     'success' => true,
                     'torrent_hash' => $hash,
-                    'files' => $result,
+                    'files' => $files,
                     'file_count' => $totalFiles,
+                    'returned_count' => count($files),
+                    'completed_file_count' => $completedFiles,
                     'total_size' => $totalSize,
-                    'formatted_total_size' => $this->formatBytes($totalSize),
-                    'total_downloaded' => $totalDownloaded,
-                    'formatted_total_downloaded' => $this->formatBytes($totalDownloaded),
-                    'overall_progress' => $totalSize > 0 ? round(($totalDownloaded / $totalSize) * 100, 2).'%' : '0%',
+                    'formatted_total_size' => QbittorrentFormatter::bytes($totalSize),
+                    'total_downloaded' => (int) round($totalDownloaded),
+                    'formatted_total_downloaded' => QbittorrentFormatter::bytes($totalDownloaded),
+                    'overall_progress' => $totalSize > 0 ? round($totalDownloaded / $totalSize * 100, 2).'%' : '0%',
+                    'sorting' => [
+                        'sort' => $sort === '' ? null : $sort,
+                        'reverse' => $reverse,
+                        'applied' => $sort !== '',
+                        'defaulted' => $sorting['defaulted'],
+                    ],
                     'pagination' => [
-                        'limit' => $limit,
+                        'limit' => $limit > 0 ? $limit : null,
                         'offset' => $offset,
-                        'returned_count' => count($result),
+                        'returned_count' => count($files),
                     ],
                     'connection_info' => [
                         'server_url' => $qbittorrent->getServerConfig()['base_url'] ?? 'unknown',
@@ -129,6 +136,8 @@ class GetTorrentContentsTool extends Tool
                     ],
                 ];
             });
+
+            return Response::text(json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
         } catch (\Exception $e) {
             Log::error('获取种子内容失败', [
                 'hash' => $hash,
@@ -136,40 +145,32 @@ class GetTorrentContentsTool extends Tool
                 'trace' => $e->getTraceAsString(),
             ]);
 
-            return [
-                'success' => false,
-                'error' => '获取种子内容失败: '.$e->getMessage(),
-            ];
+            return Response::error('获取种子内容失败: '.$e->getMessage());
         }
     }
 
     /**
-     * 获取文件优先级描述
+     * Get the tool's input schema.
+     *
+     * @return array<string, JsonSchema>
      */
-    private function getPriorityDescription(int $priority): string
+    public function schema(JsonSchema $schema): array
     {
-        return match ($priority) {
-            0 => '不下载',
-            1 => '普通优先级',
-            6 => '高优先级',
-            7 => '最高优先级',
-            default => '优先级 '.$priority
-        };
-    }
-
-    /**
-     * 格式化字节数为可读格式
-     */
-    private function formatBytes(int $bytes): string
-    {
-        $units = ['B', 'KB', 'MB', 'GB', 'TB'];
-        $unitIndex = 0;
-
-        while ($bytes >= 1024 && $unitIndex < count($units) - 1) {
-            $bytes /= 1024;
-            $unitIndex++;
-        }
-
-        return round($bytes, 2).' '.$units[$unitIndex];
+        return [
+            'hash' => $schema->string('种子的40位哈希值')
+                ->description('要查询文件列表的种子哈希值（40位十六进制字符）')
+                ->pattern('^[a-fA-F0-9]{40}$')
+                ->required(),
+            'limit' => $schema->integer('返回文件数量的限制')
+                ->description('返回文件数量的限制（可选，不传表示全部）；先排序后分页')
+                ->min(1),
+            'offset' => $schema->integer('偏移量')
+                ->description('偏移量，默认为0（可选）')
+                ->min(0),
+            'sort' => $schema->string('排序字段')
+                ->description('排序字段，可选：index, name, size, progress, priority, availability, path, filename。注意 qBittorrent 的 /torrents/files 本身不支持排序，这里是拿到全量后本地排序再分页；不传 sort 与 reverse 时默认按 size 降序（文件从大到小），显式传 sort=index 可回到种子内原始文件顺序'),
+            'reverse' => $schema->boolean('是否反向排序')
+                ->description('是否降序；不传时若也没传 sort 则为 true（配合默认 size 得到「从大到小」），传了 sort 则为 false（升序）'),
+        ];
     }
 }

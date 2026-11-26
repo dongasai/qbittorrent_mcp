@@ -1,0 +1,4 @@
+# 现在 Dockerfile 不再 COPY 源码（代码全部靠 volumes 挂载），这里只为了缩小 build context
+vendor
+node_modules
+.git
