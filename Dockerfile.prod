@@ -1,0 +1,83 @@
+# 自包含生产镜像：源码 + vendor 全部打进镜像，容器可独立运行（不依赖卷挂载）。
+# 开发仍用 Dockerfile（挂载式，见 compose.yml）。
+#
+# 注意：不要在镜像里执行 `php artisan config:cache`。
+# QbittorrentService 走 config('qbittorrent.url', env(...))，但 config/qbittorrent.php
+# 并不存在，配置缓存后 env() 返回 null，连接会静默回落到 http://localhost:8080。
+
+# ---- 依赖安装 -------------------------------------------------------------
+FROM php:8.3-cli AS vendor
+
+# php:8.3-cli 不带 unzip，composer 装 dist 包（zip）时需要
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+
+WORKDIR /app
+
+# 只复制清单，先装依赖以复用层缓存
+COPY composer.json composer.lock ./
+# --no-scripts：此刻还没有 artisan，post-autoload-dump 会失败
+RUN composer install \
+        --no-dev \
+        --no-interaction \
+        --no-progress \
+        --prefer-dist \
+        --no-scripts \
+        --no-autoloader
+
+COPY . .
+
+# 源码到位后再生成 autoload（--no-dev，dev 包本就没装）。
+# composer 的 post-autoload-dump 会自动跑 artisan package:discover，
+# 顺带把 bootstrap/cache/packages.php 预热进镜像
+RUN mkdir -p bootstrap/cache storage/framework/{cache,sessions,views} storage/logs \
+    && composer dump-autoload --no-dev --optimize --no-interaction
+
+# ---- 运行时 ---------------------------------------------------------------
+FROM php:8.3-cli
+
+# 1) max_execution_time：Laravel 侧 QBITTORRENT_TIMEOUT=30，cli-server 默认也是 30，不调会互相撞死
+# 2) memory_limit：torrents/info 全量约 46MB JSON，解析峰值实测 ~290MB，默认 128M 会 OOM 直接 500
+RUN printf 'max_execution_time=120\nmemory_limit=512M\n' > /usr/local/etc/php/conf.d/mcp.ini \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /var/www/html
+
+COPY --from=vendor --chown=www-data:www-data /app /var/www/html
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+
+# chmod 755（不是 +x）：以 www-data 运行时，脚本需要「可读」才能被 bash 解析，
+# 源码文件权限若是 701（只有 x 没有 r）会直接 Permission denied
+RUN chmod 755 /usr/local/bin/entrypoint.sh \
+    && mkdir -p database \
+        storage/framework/{cache,sessions,views} \
+        storage/logs \
+        bootstrap/cache \
+    && chown -R www-data:www-data database storage bootstrap/cache
+
+USER www-data
+
+# 默认值：真实部署用 -e 覆盖（QBITTORRENT_URL 等必须由使用方提供）
+ENV APP_ENV=production \
+    APP_DEBUG=false \
+    LOG_LEVEL=warning \
+    DB_CONNECTION=sqlite \
+    DB_DATABASE=/var/www/html/database/database.sqlite \
+    CACHE_STORE=database \
+    SESSION_DRIVER=database \
+    PHP_CLI_SERVER_WORKERS=4
+
+EXPOSE 34009
+
+# /status.json 恒返回 200（控制器内部吞下 qBittorrent 不可达的异常），
+# 所以健康检查只验证「容器内 Laravel 起得来、路由可达」，不代表已连上 qBittorrent
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS -m 4 http://127.0.0.1:34009/status.json > /dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["php", "artisan", "serve", "--host=0.0.0.0", "--port=34009", "--no-reload"]

@@ -1,4 +1,32 @@
-# 现在 Dockerfile 不再 COPY 源码（代码全部靠 volumes 挂载），这里只为了缩小 build context
+# build context 收窄：开发镜像（Dockerfile）靠卷挂载代码，生产镜像（Dockerfile.prod）里
+# vendor 由构建阶段安装，这里把不该进 context 的东西全部排除。
+
+# 依赖与版本控制
 vendor
 node_modules
 .git
+.github
+
+# 本地运行产物：绝不能进镜像（.env 含 qBittorrent 账号密码）
+.env
+.env.*
+!.env.example
+*.log
+storage/logs/*
+storage/framework/cache/*
+storage/framework/sessions/*
+storage/framework/views/*
+bootstrap/cache/*
+database/*.sqlite
+
+# 开发/测试专属
+tests
+phpunit.xml
+.phpunit.result.cache
+.agents
+.dsh
+.editorconfig
+.claude
+.php-cs-fixer.*
+docker-compose.yml
+compose.yml

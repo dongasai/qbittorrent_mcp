@@ -1,0 +1,179 @@
+name: CI
+
+on:
+  push:
+    branches: [main, laravel]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, laravel]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  # ---------------------------------------------------------------- 测试 ----
+  test:
+    name: Test and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: curl, mbstring, sqlite3, pdo_sqlite, dom, xml, tokenizer, fileinfo
+          coverage: none
+          tools: composer:v2
+
+      - name: Install dependencies
+        uses: ramsey/composer-install@v3
+        with:
+          composer-options: "--no-interaction --prefer-dist"
+
+      # 必须放在 composer install 之后：artisan 依赖 vendor/autoload.php
+      - name: Prepare environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate --force
+
+      - name: Code style
+        run: vendor/bin/pint --test app tests routes config
+
+      - name: Run tests
+        run: php artisan test
+
+  # ----------------------------------------------------------- Docker 镜像 ----
+  docker:
+    name: Build image and push to GHCR
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 仓库默认分支是 main，laravel 是实际开发分支；把两者都标成 latest，
+      # 其余分支/tag 走 ref 与 semver 规则
+      - name: Derive image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/laravel' || startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.prod
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # 冒烟测试：镜像必须能独立跑起来（无卷挂载），自动建库、迁移、
+      # /status.json 与 MCP tools/list 都要通。qBittorrent 本身不在这里，
+      # 用一个必然连不上的地址，验证的是「连不上也不该 500」
+      - name: Smoke test the image
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          REF="$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | head -n1)"
+          echo "smoke testing $REF"
+
+          docker run -d --name smoke \
+            -e QBITTORRENT_URL=http://127.0.0.1:1 \
+            -e QBITTORRENT_USERNAME=ci-smoke \
+            -e QBITTORRENT_PASSWORD=ci-smoke \
+            -e QBITTORRENT_TIMEOUT=2 \
+            -e QBITTORRENT_VERIFY_SSL=false \
+            -p 127.0.0.1:34099:34009 \
+            "$REF"
+
+          for i in $(seq 1 40); do
+            if curl -fsS -m 3 http://127.0.0.1:34099/status.json > /tmp/status.json; then
+              echo "/status.json 已就绪"
+              break
+            fi
+            if [ "$i" -eq 40 ]; then
+              echo "::error::/status.json 未能在 80s 内就绪"
+              docker logs smoke
+              exit 1
+            fi
+            sleep 2
+          done
+
+          echo "--- /status.json ---"
+          head -c 600 /tmp/status.json; echo
+
+          echo "--- MCP initialize ---"
+          curl -fsS -m 10 -D /tmp/h.txt -o /tmp/init.json \
+            -X POST http://127.0.0.1:34099/mcp/qbittorrent \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+
+          SID="$(grep -i '^mcp-session-id:' /tmp/h.txt | awk '{print $2}' | tr -d '\r')"
+          test -n "$SID" || { echo "::error::未拿到 Mcp-Session-Id"; exit 1; }
+
+          echo "--- MCP tools/list ---"
+          curl -fsS -m 10 -o /tmp/tools.json \
+            -X POST http://127.0.0.1:34099/mcp/qbittorrent \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -H "Mcp-Session-Id: $SID" \
+            -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+
+          # 工具数被分页截断（15）或注册表漏项都会在这里暴露
+          TOOL_COUNT=$(python3 -c "
+          import json, re, sys
+          raw = open('/tmp/tools.json').read()
+          m = re.search(r'\{.*\}', raw, re.S)
+          if not m:
+              sys.exit('no json found')
+          print(len(json.loads(m.group(0))['result']['tools']))
+          ")
+          echo "tools: $TOOL_COUNT"
+          if [ "$TOOL_COUNT" -ne 17 ]; then
+            echo "::error::期望 17 个工具，实际 $TOOL_COUNT"
+            docker logs smoke
+            exit 1
+          fi
+
+          echo "冒烟测试通过：$REF"
+
+      - name: Clean up smoke container
+        if: always() && github.event_name != 'pull_request'
+        run: docker rm -f smoke || true

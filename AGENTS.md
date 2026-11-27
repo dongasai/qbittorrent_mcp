@@ -47,8 +47,9 @@ graph TD
 | 路由 | `routes/` | `ai.php` 注册 stdio + HTTP 两种传输；`web.php` 提供只读状态首页 | [AGENTS.md](routes/AGENTS.md) |
 | 配置 | `config/` | Laravel 标准配置 + `mcp.php`（大部分段未被代码读取） | [AGENTS.md](config/AGENTS.md) |
 | 数据层 | `database/` | 4 个迁移（users / cache / jobs / mcp_sessions）、1 工厂、1 种子 | 见本文件「数据模型」 |
-| 测试 | `tests/` | PHPUnit 11，2 个脚手架 + 4 组回归测试（41 例） | 见本文件「测试策略」 |
+| 测试 | `tests/` | PHPUnit 11，2 个脚手架 + 4 组回归测试（45 例） | 见本文件「测试策略」 |
 | 文档 | `docs/` | `laravelmcp.md`（1359 行上游手册）、`mcp.md`（工具清单，2026-11-15 增补 add_torrents） | [AGENTS.md](docs/AGENTS.md) |
+| CI | `.github/workflows/` | `ci.yml`：test（PHPUnit + pint）+ docker（构建 `Dockerfile.prod` 推 GHCR 并冒烟） | 见本文件「已知陷阱」8 |
 
 ## 对外接口（实测）
 
@@ -99,9 +100,17 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | php artisan mcp:start qb
 composer run server                              # 34009，已内置 PHP_CLI_SERVER_WORKERS=4 + --no-reload
 php artisan serve --host=0.0.0.0 --port=34009 --no-reload
 
-# HTTP（Docker，挂载式）
+# HTTP（Docker，挂载式开发）
 docker compose up -d                             # 代码走卷挂载，改代码后只需 restart
 docker compose restart
+
+# HTTP（Docker，自包含生产镜像；CI 构建并推送到 GHCR）
+docker build -f Dockerfile.prod -t qbittorrent-mcp:prod .
+docker run -d -p 34009:34009 \
+  -e QBITTORRENT_URL=http://192.168.4.105:8989 \
+  -e QBITTORRENT_USERNAME=admin -e QBITTORRENT_PASSWORD=****** \
+  qbittorrent-mcp:prod
+bash scripts/smoke-prod.sh qbittorrent-mcp:prod   # 本地复现 CI 冒烟步骤
 
 # Inspector
 php artisan mcp:inspector mcp/qbittorrent           # web 服务器
@@ -119,22 +128,26 @@ php artisan mcp:inspector qbittorrent               # local 服务器
 4. **错误返回一律用 `Response::error()`。** 2026-11-12 已把 `ServerInfoTool` / `GetAppPreferencesTool` / `GetGlobalLimitsTool` 三个吞异常的 `Response::text('...失败: ...')` 改掉，现在 17/17 失败都返回 `isError: true`。
    - 配套坑：`Request::string()` 返回 `Stringable`，塞进 `http_build_query` 会被静默丢弃（`list_torrents` 的 filter/sort 曾经全部失效），也不能用于 `===` 比较（`get_torrent_properties` 曾经永远报「未找到种子」）。一律 `(string) $request->string(...)`。
 5. **工具清单以 `php artisan mcp:start qbittorrent` 的 `tools/list` 为准。**（`docs/mcp.md` 已于 2026-11-12 重写，历史错误保留在 [docs/AGENTS.md](docs/AGENTS.md) 的 FAQ 里。）
-6. **Docker 采用挂载式开发部署**（2026-11-11 定稿）：[Dockerfile](Dockerfile) 只有 `FROM php:8.3-cli` + 一行 ini + `CMD artisan serve`，**不 COPY 源码、不 composer install**；代码/配置/`database/database.sqlite` 全部由 [compose.yml](compose.yml) 的 `.:/var/www/html` 挂载。容器 `user: "1000:1000"`（宿主 uid）避免挂载目录写权限问题。改代码后**无需重建镜像**，直接 `docker compose restart` 即可。
-   - 坑：`php:8.3-cli` 无 Apache（`artisan serve` 底层是 `php -S`，够用）；该镜像也**没有 zip/unzip**，若将来改回镜像内 `composer install` 必须先 `apt-get install unzip`。
+6. **Docker 有两份 Dockerfile，别混用。**
+   - [Dockerfile](Dockerfile)（挂载式开发，2026-11-11 定稿）：只有 `FROM php:8.3-cli` + 一行 ini + `CMD artisan serve`，**不 COPY 源码、不 composer install**；代码/配置/`database/database.sqlite` 全部由 [compose.yml](compose.yml) 的 `.:/var/www/html` 挂载。容器 `user: "1000:1000"`（宿主 uid）避免挂载目录写权限问题。改代码后**无需重建镜像**，直接 `docker compose restart` 即可。该镜像**不能独立运行**（不含源码）。
+   - [Dockerfile.prod](Dockerfile.prod)（自包含生产镜像，2026-11-27 新增）：多阶段 `composer install --no-dev` → `COPY . .` → 运行时 `USER www-data` + [docker/entrypoint.sh](docker/entrypoint.sh)。entrypoint 做三件幂等事：缺 `APP_KEY` 时生成并落盘 `storage/app/.app_key`、SQLite 库文件不存在则 `touch` + `migrate --force`、**删除 `bootstrap/cache/config.php`**（见陷阱 1）。CI 构建并推送的就是这份。
+   - 坑：`php:8.3-cli` 无 Apache（`artisan serve` 底层是 `php -S`，够用）；该镜像也**没有 zip/unzip**，`Dockerfile.prod` 的依赖阶段已 `apt-get install unzip`。
    - 坑：宿主 `app/Services/` 目录权限是 700，若改回 `COPY . .` 且以 `www-data` 运行会 `Permission denied`。
-7. **`compose.yml` 与 `docker-compose.dev.yml` 曾是同一份内容**；现在只有 [compose.yml](compose.yml) 是挂载式（`docker-compose.dev.yml` 仍是旧的镜像内构建写法，未同步）。`compose.yml` 仍未纳入版本控制。
+   - 坑：`entrypoint.sh` 必须 `chmod 755` 而不是 `chmod +x`——以 `www-data` 运行时 bash 要能**读**脚本，权限位只有 x 没有 r 会直接 `Permission denied`（本地实测踩过）。
+7. **`compose.yml` 与 `docker-compose.dev.yml` 曾是同一份内容**；现在只有 [compose.yml](compose.yml) 是挂载式（`docker-compose.dev.yml` 仍是旧的镜像内构建写法，未同步）。`compose.yml` 仍未纳入版本控制（`.gitignore` 里写着 `compose.yml`）。
+8. **CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）有两个 job。** `test`：setup-php 8.3 → composer install → `cp .env.example .env` + `key:generate`（必须在 install 之后，artisan 依赖 vendor）→ `pint --test app tests routes config` → `php artisan test`。`docker`：buildx 多架构（amd64+arm64）构建 `Dockerfile.prod` 推 GHCR，PR 只构建不推送，然后跑容器冒烟——`/status.json` 必须 200、MCP `tools/list` 必须**正好 17 个**（用来抓分页截断与注册漏项）。冒烟脚本在本地也能跑：[scripts/smoke-prod.sh](scripts/smoke-prod.sh)。
 
 ## 测试策略
 
 - 框架：PHPUnit 11.5.44，配置见 [phpunit.xml](phpunit.xml)（testing 环境用 `array` cache/session、`sqlite :memory:`）。
 - 现状：`QbittorrentFormatterTest`（13 例）+ `TorrentMapperTest`（8 例）+ `TorrentActionsTest`（13 例）+ `TorrentFileSupportTest`（5 例）覆盖枚举、哨兵值、字段映射、filter/sort 校验、名字搜索、写操作参数校验与种子文件解析；另有 2 个脚手架用例。Tool 类仍靠端到端手工验证（依赖真实 qBittorrent）。
-- `php artisan test` 实测：41 passed / 190 assertions。
+- `php artisan test` 实测：45 passed / 227 assertions（含 `QbittorrentStatusController` 的 Feature 用例）。
 - 若要补工具测试，用框架自带能力（避免真的打 qBittorrent）：
   ```php
   $response = qBittorrentServer::tool(ListTorrentsTool::class, ['filter' => 'all']);
   $response->assertOk();
   ```
-- 改了 Tool 类后，必须跑 `vendor/bin/pint --dirty`。当前 `vendor/bin/pint --test app tests` 全绿（34 个文件）。
+- 改了 Tool 类后，必须跑 `vendor/bin/pint --dirty`。当前 `vendor/bin/pint --test app tests routes config` 全绿（48 个文件，与 CI 同范围）。
 
 ## 编码规范
 
@@ -152,10 +165,14 @@ php artisan mcp:inspector qbittorrent               # local 服务器
 - 改传输方式：只动 `routes/ai.php`，不要动 `config/mcp.php` 的 `transports` 段（死配置）。
 - 排查「连不上」：先 `curl` qBittorrent 本体，再 `php artisan mcp:start qbittorrent` 手发 `tools/call`。
 - 不要 `config:cache`；不要 `db:seed`；不要把 `http_dedicated` 当既有实现来改。
-- 仓库分支为 `laravel`（默认），另有 `main`；远端 `origin git@github.com:dongasai/qbittorrent_mcp.git`。
+- 仓库分支为 `laravel`（实际开发分支）与 `main`（GitHub 默认分支，CI 两个分支都跑）；远端 `origin git@github.com:dongasai/qbittorrent_mcp.git`。
 
 ## 变更记录 (Changelog)
 
+- **2026-11-27T13:00:00+0800** — 新增 GitHub CI 的 docker build。`.github/workflows/ci.yml` 两个 job：`test`（setup-php 8.3 + composer install + pint + phpunit）、`docker`（buildx 多架构构建 [Dockerfile.prod](Dockerfile.prod) → 推 GHCR `ghcr.io/dongasai/qbittorrent_mcp` → 容器冒烟）。配套新增 [Dockerfile.prod](Dockerfile.prod)（自包含多阶段生产镜像）、[docker/entrypoint.sh](docker/entrypoint.sh)（幂等生成 APP_KEY / 建 sqlite 并迁移 / 清配置缓存）、[scripts/smoke-prod.sh](scripts/smoke-prod.sh)（本地复现 CI 冒烟的同一套断言）。原有挂载式 [Dockerfile](Dockerfile) 与 `compose.yml` 保持不动。`.dockerignore` 扩写为「.env / 日志 / sqlite / tests / .dsh 一律不进 context」。
+  - 坑 1：`docker/entrypoint.sh` 权限必须 755 而非 +x，否则以 `www-data`（非 root）运行时 bash 读不了脚本，直接 `Permission denied` 退出（本地实测踩过）。
+  - 坑 2：CI 里 `php artisan key:generate` 必须在 `composer install` **之后**，否则 artisan 找不到 `vendor/autoload.php`。
+  - 实测（本地 x86_64 宿主、linux/amd64 镜像）：镜像可独立启动、自动建库迁移、`/status.json` 返回 200（qBittorrent 不可达时 ok:false 而非 500）、MCP `initialize` 拿到 session、`tools/list` 正好 17 个工具。
 - **2026-11-15T02:30:00+0800** — 新增 `add_torrents`（工具总数 16 → 17，12 只读 + 5 写）：支持磁力/URL、本地 .torrent 路径、base64 三种入参，multipart 上传走传输层；配 `Support/TorrentFileSupport` 本地算 infohash 用于加完回读核对；补 5 例单测（共 41 例 / 190 断言）。同时 `list_torrents` 增加 `name` 本地搜索。
 - **2026-11-12T05:00:00+0800** — 新增 4 个写操作工具（`pause_torrents` / `resume_torrents` / `delete_torrents` / `set_file_priority`），工具总数 12 → 16；`list_torrents` 增加 filter/sort 本地白名单（qBittorrent 会静默忽略非法 filter、并对非法 sort 返回非 JSON 400）；`qBittorrentServer::$defaultPaginationLength` 15 → 50（16 个工具否则被分页截断）；单元测试 23 → 34 例。
 - **2026-11-12T03:20:00+0800** — 12 个 MCP 工具全量缺陷修复（详见 [app/Services/Mcp/Tools/AGENTS.md](app/Services/Mcp/Tools/AGENTS.md)）：补齐 `$name`/`$title`/注解、统一 `Response::error()`、修 Stringable 取参、peers 改走 `/sync/torrentPeers`、webseeds 端点大小写、`/files` 进度口径、pieceStates 已下载判定、tracker 状态枚举、5.x 字段名与 stoppedUP 完成态；新增 `Support/QbittorrentFormatter` 与 `Support/TorrentMapper`；单元测试 23 例全绿、pint 全绿；容器重启后 12 个工具经 HTTP `tools/call` 全部通过。
